@@ -22,6 +22,7 @@ use crate::{
    js::ui::{
       DesktopAccessory,
       DesktopAction,
+      DesktopButton,
       DesktopMember,
    },
    members::Place,
@@ -44,6 +45,8 @@ pub struct Desktop<'js> {
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.addHeaderButton` and `addComposerButton` registrations.
+   pub buttons:       RefCell<Vec<DesktopButton<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -106,4 +109,12 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);
    emoji::unlock(!pickers.is_empty());
+   drop(pickers);
+
+   let mut buttons = registry.buttons.borrow_mut();
+   let before_buttons = buttons.len();
+   buttons.retain(|entry| entry.plugin != name);
+   if buttons.len() != before_buttons {
+      crate::js::ui::sync_buttons(&buttons);
+   }
 }

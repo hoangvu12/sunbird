@@ -6,6 +6,7 @@
 
 mod accessories;
 mod badges;
+mod buttons;
 mod context_menu;
 mod discord;
 mod emoji;
@@ -118,6 +119,7 @@ pub fn prepare() -> Result<(), Error> {
    accessories::install(&image);
    members::install(&image);
    headers::install(&image, header);
+   buttons::install(&image);
    icons::install(&image);
    context_menu::install(&image);
    message::install(&image);

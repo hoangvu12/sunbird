@@ -1,0 +1,347 @@
+//! Plugin buttons in the chat header's toolbar (`phoenix.ui.addHeaderButton`)
+//! and the composer (`phoenix.ui.addComposerButton`) on Desktop Phoenix.
+//!
+//! Both rows are `Div`s built through one `when` wrapper per button, found by
+//! [`desktop::header_toolbar`] and [`desktop::composer_buttons`]. The call of
+//! the member list button's wrapper and of the sticker button's wrapper are
+//! pointed at detours that add native Mana buttons to the row they return. A
+//! tinted button, a toggle that is on, draws as a primary button.
+//!
+//! The header render keeps its `Option<ChannelId>` in its frame, which the
+//! header call's island stores for the detour; the composer's buttons get the
+//! channel the header last drew.
+
+use std::{
+   ffi::c_void,
+   ptr,
+   sync::{
+      OnceLock,
+      PoisonError,
+      RwLock,
+      atomic::{
+         AtomicU64,
+         AtomicUsize,
+         Ordering,
+      },
+      mpsc,
+   },
+};
+
+use phoenix_hook::{
+   image::Image,
+   x86::Abi,
+};
+use phoenix_sigs::desktop::{
+   self,
+   Frame,
+   layout,
+};
+
+use crate::{
+   accessories::invalidate_discord_windows,
+   gpui::{
+      self,
+      BtnSize,
+      BtnVariant,
+      RawDiv,
+      RcFnVtbl,
+   },
+   members::MIN_SNOWFLAKE,
+};
+
+/// `row.when(cond, |row| row.child(button))`, `(sret, row, cond, &env)`.
+type WrapperFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u8, *const c_void) -> *mut c_void;
+
+/// The row a button joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+   Header,
+   Composer,
+}
+
+/// What the detours draw for one registered button.
+#[derive(Clone, Debug)]
+pub struct Drawn {
+   pub id:    u64,
+   pub bar:   Bar,
+   pub label: String,
+   /// A tint is set, which plugins use for a toggle that is on.
+   pub on:    bool,
+}
+
+static BUTTONS: RwLock<Vec<Drawn>> = RwLock::new(Vec::new());
+static ORIG_HEADER: OnceLock<WrapperFn> = OnceLock::new();
+static ORIG_COMPOSER: OnceLock<WrapperFn> = OnceLock::new();
+/// The `Div` size both rows move, checked against the decoded layout.
+static DIV_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// The header render's frame, stored by the header call's island.
+static HEADER_FRAME: AtomicUsize = AtomicUsize::new(0);
+static CHANNEL_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The channel the chat header last drew, `0` for none.
+static CHANNEL: AtomicU64 = AtomicU64::new(0);
+static PRESSES: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+
+static BUTTON_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: ptr::null(),
+   size:          size_of::<u64>(),
+   align:         align_of::<u64>(),
+   call_once:     button_press as *const c_void,
+   call_mut:      button_press as *const c_void,
+   call:          button_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+/// Replaces what the detours draw and redraws Discord.
+pub fn sync(mut buttons: Vec<Drawn>) {
+   for button in &mut buttons {
+      if button.label.is_empty() {
+         "Plugin".clone_into(&mut button.label);
+      }
+   }
+   *BUTTONS.write().unwrap_or_else(PoisonError::into_inner) = buttons;
+   invalidate_discord_windows();
+}
+
+/// The channel the chat header last drew.
+pub fn current_channel() -> Option<u64> {
+   Some(CHANNEL.load(Ordering::Relaxed)).filter(|&id| id >= MIN_SNOWFLAKE)
+}
+
+/// Hooks both rows, from `DllMain` after [`gpui::locate`].
+pub fn install(image: &Image<'static>) {
+   let Some(div) = gpui::layout().map(|layout| layout.div.size) else {
+      log::warn!("desktop buttons: no GPUI builders, skipping");
+      return;
+   };
+   if div > layout::DIV_CAP {
+      log::warn!("desktop buttons: Div is {div:#x} bytes, skipping");
+      return;
+   }
+   DIV_SIZE.store(div, Ordering::Release);
+   match desktop::header_toolbar(image) {
+      Ok(found) if found.row.div_size == div => install_header(image, &found),
+      Ok(found) => {
+         log::warn!(
+            "desktop buttons: header moves {:#x} bytes",
+            found.row.div_size
+         );
+      },
+      Err(err) => log::warn!("desktop buttons: {err}, skipping the header"),
+   }
+   match desktop::composer_buttons(image) {
+      Ok(row) if row.div_size == div => {
+         hook(
+            image,
+            &row,
+            &[],
+            composer_detour as *const () as usize,
+            &ORIG_COMPOSER,
+            "composer",
+         );
+      },
+      Ok(row) => log::warn!("desktop buttons: composer moves {:#x} bytes", row.div_size),
+      Err(err) => log::warn!("desktop buttons: {err}, skipping the composer"),
+   }
+}
+
+fn install_header(image: &Image<'static>, found: &desktop::HeaderToolbar) {
+   CHANNEL_SLOT.store(found.channel_slot, Ordering::Release);
+   let island = store_frame(Frame::of(Abi::of(image)), HEADER_FRAME.as_ptr() as usize);
+   hook(
+      image,
+      &found.row,
+      &island,
+      header_detour as *const () as usize,
+      &ORIG_HEADER,
+      "header",
+   );
+}
+
+/// Island code storing `frame` at `to`: `mov rax, to; mov [rax], frame`, the
+/// stack through `r11`. Neither is an argument register, and the wrapper's
+/// result overwrites `rax`.
+fn store_frame(frame: Frame, to: usize) -> Vec<u8> {
+   let mut code = vec![0x48, 0xB8];
+   code.extend(to.to_le_bytes());
+   match frame {
+      Frame::Reg(register) => {
+         let number = u8::try_from(register.number()).unwrap_or(0);
+         code.extend([0x48 | (number >> 3 & 1) << 2, 0x89, (number & 7) << 3]);
+      },
+      Frame::Stack => code.extend([0x4C, 0x8D, 0x5C, 0x24, 0x08, 0x4C, 0x89, 0x18]),
+   }
+   code
+}
+
+fn hook(
+   image: &Image<'static>,
+   row: &desktop::ButtonRow,
+   island: &[u8],
+   detour: usize,
+   orig: &OnceLock<WrapperFn>,
+   what: &str,
+) {
+   // SAFETY: the wrapper, `(sret, row, cond, &env) -> Div`, stored before any
+   // call can reach the detour.
+   let _ = orig.set(unsafe { std::mem::transmute::<usize, WrapperFn>(row.wrapper) });
+   // SAFETY: runs from `prepare` before Discord threads execute; the island
+   // only touches `rax` and `r11`, which the wrapper does not read.
+   match unsafe { image.hook_call(row.site, island, detour) } {
+      Ok(target) if target == row.wrapper => {
+         log::info!("desktop buttons: hooked the {what} row @ {:#x}", row.site);
+      },
+      Ok(target) => {
+         log::warn!(
+            "desktop buttons: {what} row {:#x} called {target:#x}",
+            row.site
+         );
+      },
+      Err(err) => log::warn!("desktop buttons: {what} row hook failed: {err}"),
+   }
+}
+
+unsafe extern "C" fn header_detour(
+   sret: *mut c_void,
+   row: *mut c_void,
+   cond: u8,
+   env: *const c_void,
+) -> *mut c_void {
+   let Some(orig) = ORIG_HEADER.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards the wrapper's own arguments.
+   let out = unsafe { orig(sret, row, cond, env) };
+   let frame = HEADER_FRAME.load(Ordering::Relaxed);
+   if frame != 0 {
+      let slot = CHANNEL_SLOT.load(Ordering::Relaxed);
+      // SAFETY: the island stored the live header render's frame, which keeps
+      // its `Option<ChannelId>` argument at `slot`: the tag, then the id.
+      let channel = unsafe {
+         let at = (frame as *const u8).add(slot);
+         if at.cast::<u32>().read_unaligned() == 1 {
+            at.add(8).cast::<u64>().read_unaligned()
+         } else {
+            0
+         }
+      };
+      CHANNEL.store(channel, Ordering::Relaxed);
+   }
+   let _ = std::panic::catch_unwind(|| append(Bar::Header, out));
+   out
+}
+
+unsafe extern "C" fn composer_detour(
+   sret: *mut c_void,
+   row: *mut c_void,
+   cond: u8,
+   env: *const c_void,
+) -> *mut c_void {
+   let Some(orig) = ORIG_COMPOSER.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards the wrapper's own arguments.
+   let out = unsafe { orig(sret, row, cond, env) };
+   let _ = std::panic::catch_unwind(|| append(Bar::Composer, out));
+   out
+}
+
+/// Adds the buttons registered for `bar` to the row the wrapper returned.
+fn append(bar: Bar, div: *mut c_void) {
+   let size = DIV_SIZE.load(Ordering::Relaxed);
+   if div.is_null() || size == 0 || size > layout::DIV_CAP {
+      return;
+   }
+   let buttons = BUTTONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|button| button.bar == bar)
+      .cloned()
+      .collect::<Vec<_>>();
+   if buttons.is_empty() {
+      return;
+   }
+   let mut row = RawDiv::zeroed();
+   // SAFETY: `div` is the `Div` of `size` bytes the wrapper just wrote, moved
+   // out here and back below.
+   unsafe { ptr::copy_nonoverlapping(div.cast::<u8>(), row.as_mut_ptr(), size) };
+   for button in buttons {
+      let variant = if button.on {
+         BtnVariant::Primary
+      } else {
+         BtnVariant::Secondary
+      };
+      let id = format!("sunbird-button-{}", button.id);
+      if let Some(raw) = gpui::build_raw_button(
+         &id,
+         &button.label,
+         variant,
+         BtnSize::Small,
+         &raw const BUTTON_VTBL,
+         button.id,
+      ) {
+         row = gpui::push_raw_button(row, raw);
+      }
+   }
+   // SAFETY: writes the row back where the wrapper returned it.
+   unsafe { ptr::copy_nonoverlapping(row.as_mut_ptr(), div.cast::<u8>(), size) };
+}
+
+/// Mana `Button::on_click`'s `Fn::call(&self, event, window, app)`.
+unsafe extern "C" fn button_press(
+   self_ptr: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   if self_ptr.is_null() {
+      return;
+   }
+   // SAFETY: `self_ptr` points at the button id inside our `Rc<dyn Fn>`.
+   let id = unsafe { self_ptr.read() };
+   let _ = presses().send(id);
+}
+
+/// Runs presses off Discord's UI thread, which must not wait on plugins.
+fn presses() -> &'static mpsc::Sender<u64> {
+   PRESSES.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<u64>();
+      let _ = std::thread::Builder::new()
+         .name("sunbird-buttons".to_owned())
+         .spawn(move || {
+            while let Ok(id) = rx.recv() {
+               if let Some(engine) = phoenix_runtime::engine() {
+                  crate::js::ui::press_button(&engine, id, current_channel());
+               }
+            }
+         });
+      tx
+   })
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_hook::x86::Register;
+
+   use super::*;
+
+   #[test]
+   fn islands_store_the_frame() {
+      let text = |frame: Frame| {
+         let code = store_frame(frame, 0x1122_3344_5566_7788);
+         phoenix_hook::x86::disasm(&code, 0, usize::MAX)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("; ")
+      };
+      assert_eq!(
+         text(Frame::Reg(Register::RBP)),
+         "mov rax,1122334455667788h; mov [rax],rbp"
+      );
+      assert_eq!(
+         text(Frame::Stack),
+         "mov rax,1122334455667788h; lea r11,[rsp+8]; mov [rax],r11"
+      );
+   }
+}
