@@ -313,6 +313,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
+         for (name, found) in [
+            ("user context menu", desktop::user_context_menu(image)),
+            ("guild context menu", desktop::guild_context_menu(image)),
+            ("channel context menu", desktop::channel_context_menu(image)),
+            ("role context menu", desktop::role_context_menu(image)),
+         ] {
+            report(name, found.map(|menu| at(menu.build_fn)));
+         }
          report(
             "native modal",
             gpui
