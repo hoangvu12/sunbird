@@ -3745,8 +3745,6 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
       .iter()
       .map(|&(start, end)| (start, decoded_calls(image, start, end, 600)))
       .collect();
-   let c_set: HashSet<usize> = set_c.iter().map(|&(start, _)| start).collect();
-
    // `text_get(out, field, app)` opens with `lea arg0, [app + entities]` for
    // `EntityMap::get`, which tells it from `Entity::read(entity, app)` that
    // ELF builds keep out of line.
@@ -3759,41 +3757,47 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
             .map(|w| usize::from(w[3]))
       })
    };
-   // `text_get` is the member of C called by the most other members of C (>= 3).
-   let mut caller_counts: HashMap<usize, usize> = HashMap::new();
-   for (func, calls) in &c_calls {
-      let mut seen = HashSet::new();
-      for &(_, callee) in calls {
-         if callee != *func
-            && c_set.contains(&callee)
-            && seen.insert(callee)
-            && app_entities_of(callee).is_some()
-         {
-            *caller_counts.entry(callee).or_default() += 1;
-         }
-      }
-   }
-   let mut ranked: Vec<(usize, usize)> = caller_counts
-      .into_iter()
-      .filter(|&(_, count)| count >= 3)
-      .map(|(func, count)| (count, func))
-      .collect();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   let text_get = clear_winner("FieldState text_get", &ranked, 2)?;
-
-   let text_get_calls = &c_calls
+   let calls_of = |func: usize| {
+      image
+         .function_bounds(func)
+         .filter(|&(start, _)| start == func)
+         .map(|(start, end)| decoded_calls(image, start, end, 600))
+   };
+   // A `set_value` in C opens `[SharedString::from, text_get, ...]`, and
+   // `text_get` ends in that same `SharedString::from`. `text_get` itself may
+   // fall outside C, where COFF loads the panic's verb and type name as two
+   // literals.
+   let mut text_gets: Vec<(usize, Vec<(usize, usize)>)> = c_calls
       .iter()
-      .find(|(f, _)| *f == text_get)
-      .ok_or("text_get missing from set C")?
-      .1;
+      .filter_map(|(_, calls)| {
+         let (&(_, from), &(_, get)) = (calls.first()?, calls.get(1)?);
+         if from == get || app_entities_of(get).is_none() {
+            return None;
+         }
+         let get_calls = calls_of(get)?;
+         let entity_map_get = get_calls.first()?.1;
+         (entity_map_get != from && get_calls.iter().skip(1).any(|&(_, callee)| callee == from))
+            .then_some((get, get_calls))
+      })
+      .collect();
+   text_gets.sort_unstable_by_key(|(func, _)| *func);
+   text_gets.dedup_by_key(|(func, _)| *func);
+   let [(text_get, text_get_calls)] = &text_gets[..] else {
+      return Err(format!(
+         "FieldState text_get matched {} functions",
+         text_gets.len()
+      ));
+   };
+   let text_get = *text_get;
    let entity_map_get = text_get_calls
       .first()
       .ok_or("text_get has no EntityMap::get call")?
       .1;
 
-   // `set_value` is the member of C whose calls start `[SharedString::from,
-   // text_get, ...]`, clears `pending_value` (`mov byte [reg + d8], 0xff`) and
-   // updates the `RichTextState` entity by type name (its length in arg 3).
+   // `set_value::<&str>(field, ptr, len, window, cx)` is the caller of
+   // `text_get` whose calls start `[SharedString::from, text_get, ...]`, clears
+   // `pending_value` (`mov byte [reg + d8], 0xff`) and updates the
+   // `RichTextState` entity by type name (its length in arg 3).
    let rts_len =
       u8::try_from(READ_PANIC.len() - b"read".len()).map_err(|_| "RichTextState name too long")?;
    let len_loads = imm_loads(abi.arg(3), rts_len);
@@ -3802,9 +3806,13 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
          .iter()
          .any(|load| code.windows(load.len()).any(|w| w == load.as_slice()))
    };
-   let set_value_hits: Vec<(usize, &Vec<(usize, usize)>)> = c_calls
-      .iter()
-      .filter(|(func, calls)| {
+   let mut text_get_callers: Vec<usize> = callers(image, text_get).into_iter().collect();
+   text_get_callers.sort_unstable();
+   let set_value_hits: Vec<(usize, Vec<(usize, usize)>)> = text_get_callers
+      .into_iter()
+      .filter_map(|func| {
+         let (start, end) = image.function_bounds(func)?;
+         let calls = decoded_calls(image, start, end, 600);
          // `SharedString::from(&str)`, which `text_get` ends with too. ELF
          // keeps `set_value::<String>` beside it, which converts first.
          if calls.len() < 4
@@ -3814,28 +3822,28 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
                .iter()
                .any(|&(_, callee)| callee == calls[0].1)
          {
-            return false;
+            return None;
          }
-         let Some((start, end)) = image.function_bounds(*func) else {
-            return false;
-         };
-         let Some(body) = image.read(start, end - start) else {
-            return false;
-         };
+         let body = image.read(start, end - start)?;
+         // The text arrives as `(ptr, len)` and goes on to `SharedString::from`
+         // untouched. Win64's `set_value::<&String>` reads it through arg 1.
+         let text = phoenix_hook::x86::arg_use(abi, 1, body, start);
+         if text.extent != 0 || text.calls.first().is_none_or(|args| args[1] != Some(0)) {
+            return None;
+         }
          // ELF repeats the store on the unwind path.
          let mut stores = none_stores(body);
          stores.dedup();
-         stores.len() == 1 && loads_len(body)
+         (stores.len() == 1 && loads_len(body)).then_some((start, calls))
       })
-      .map(|(f, calls)| (*f, calls))
       .collect();
-   if set_value_hits.len() != 1 {
+   let [(set_value, sv_calls)] = &set_value_hits[..] else {
       return Err(format!(
          "FieldState::set_value matched {} functions",
          set_value_hits.len()
       ));
-   }
-   let (set_value, sv_calls) = set_value_hits[0];
+   };
+   let set_value = *set_value;
 
    // `arc_drop_slow` is called right after `lock dec qword ptr [rax]` (`F0 48 FF
    // 08`).
