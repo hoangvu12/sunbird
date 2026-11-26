@@ -353,6 +353,25 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'
          })?,
       )?;
    }
+   // The mobile guild list has no plugin slot yet, so cross-platform plugins
+   // get a remover that does nothing.
+   ui.set(
+      "addServerRailButton",
+      Function::new(
+         ctx.clone(),
+         |ctx: Ctx<'js>, _options: rquickjs::function::Opt<Value<'js>>| {
+            let remove = Function::new(ctx.clone(), || {})?;
+            remove.set(
+               "update",
+               Function::new(
+                  ctx.clone(),
+                  |_patch: rquickjs::function::Opt<Value<'js>>| {},
+               )?,
+            )?;
+            Ok::<_, rquickjs::Error>(remove)
+         },
+      )?,
+   )?;
    add_sheets(ctx, &ui)?;
    add_page(ctx, plugin, &ui)?;
    add_view_hooks(ctx, plugin, &ui)?;

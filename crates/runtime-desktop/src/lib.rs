@@ -1,6 +1,6 @@
 //! phoenix on Desktop Phoenix: the access gate, the HTTP transport hooks, the
 //! Sunbird pages in User Settings, message accessories, member list
-//! decorations and the tray.
+//! decorations, server rail buttons and the tray.
 
 #![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 
@@ -18,6 +18,7 @@ mod members;
 mod message;
 mod modal;
 mod os;
+mod rail;
 mod settings;
 mod staff;
 
@@ -117,6 +118,7 @@ pub fn prepare() -> Result<(), Error> {
    let header = headers::locate(&image);
    accessories::install(&image);
    members::install(&image);
+   rail::install(&image);
    headers::install(&image, header);
    icons::install(&image);
    context_menu::install(&image);

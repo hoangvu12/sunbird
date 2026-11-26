@@ -23,8 +23,10 @@ use crate::{
       DesktopAccessory,
       DesktopAction,
       DesktopMember,
+      DesktopRailButton,
    },
    members::Place,
+   rail,
 };
 
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
@@ -44,6 +46,8 @@ pub struct Desktop<'js> {
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.addServerRailButton` press handlers.
+   pub rail_buttons:  RefCell<Vec<DesktopRailButton<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -62,8 +66,8 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, and emoji pick handlers `name` registered and redraws Discord
-/// without them.
+/// callbacks, emoji pick handlers and rail buttons `name` registered and
+/// redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -106,4 +110,15 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);
    emoji::unlock(!pickers.is_empty());
+   drop(pickers);
+
+   let mut buttons = registry.rail_buttons.borrow_mut();
+   let gone = buttons
+      .iter()
+      .filter(|entry| entry.plugin == name)
+      .map(|entry| entry.id)
+      .collect::<Vec<_>>();
+   buttons.retain(|entry| entry.plugin != name);
+   drop(buttons);
+   rail::remove(&gone);
 }

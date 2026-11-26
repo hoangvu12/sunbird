@@ -93,6 +93,16 @@ pub struct DesktopAction<'js> {
    pub on_press: Function<'js>,
 }
 
+/// A `phoenix.ui.addServerRailButton` press handler, under the plugin's own
+/// `id` for the button.
+#[derive(Clone)]
+pub struct DesktopRailButton<'js> {
+   pub id:       u64,
+   pub plugin:   String,
+   pub key:      String,
+   pub on_press: Function<'js>,
+}
+
 impl DesktopAction<'_> {
    pub fn meta(&self) -> ActionMeta {
       ActionMeta {
@@ -610,6 +620,153 @@ fn add_message_action<'js>(
    Ok(remove)
 }
 
+/// A rail badge: a positive count, capped at `99+`, or a short label.
+fn parse_badge(value: &Value<'_>) -> Option<String> {
+   if let Some(count) = value.as_number() {
+      return (count >= 1.0).then(|| {
+         if count > 99.0 {
+            "99+".to_owned()
+         } else {
+            format!("{}", count.trunc())
+         }
+      });
+   }
+   let text = value.as_string()?.to_string().ok()?;
+   let text = text.chars().take(4).collect::<String>();
+   (!text.is_empty()).then_some(text)
+}
+
+/// `icon` as SVG markup, registered for drawing. Without it or where icons
+/// cannot be drawn, the button shows the tooltip's initials.
+fn rail_icon(svg: Option<&str>) -> Option<&'static str> {
+   svg.and_then(icons::register)
+}
+
+fn add_server_rail_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+   let key = options.get::<_, Option<String>>("id")?.unwrap_or_default();
+   let icon = options.get::<_, Option<String>>("icon")?;
+   let tooltip = options
+      .get::<_, Option<String>>("tooltip")?
+      .unwrap_or_default();
+   let badge = parse_badge(&options.get::<_, Value<'js>>("badge")?);
+   let tint = options.get::<_, Option<f64>>("tint")?.map(to_argb);
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+
+   let replaced = {
+      let registry = ctx
+         .userdata::<Desktop<'js>>()
+         .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+      let mut list = registry.rail_buttons.borrow_mut();
+      let replaced = list
+         .iter()
+         .filter(|entry| !key.is_empty() && entry.plugin == plugin && entry.key == key)
+         .map(|entry| entry.id)
+         .collect::<Vec<_>>();
+      list.retain(|entry| !replaced.contains(&entry.id));
+      list.push(DesktopRailButton {
+         id,
+         plugin: plugin.to_owned(),
+         key,
+         on_press,
+      });
+      replaced
+   };
+   crate::rail::remove(&replaced);
+   crate::rail::upsert(crate::rail::RailButton {
+      id,
+      priority,
+      icon: rail_icon(icon.as_deref()),
+      tint,
+      tooltip,
+      badge,
+   });
+
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .rail_buttons
+            .borrow_mut()
+            .retain(|entry| entry.id != id);
+      }
+      crate::rail::remove(&[id]);
+   })?;
+   remove.set(
+      "update",
+      Function::new(ctx.clone(), move |patch: Object<'js>| {
+         let icon = patch
+            .get::<_, Value<'js>>("icon")
+            .ok()
+            .filter(|value| !value.is_undefined());
+         let tooltip = patch.get::<_, Option<String>>("tooltip").ok().flatten();
+         let badge = patch
+            .get::<_, Value<'js>>("badge")
+            .ok()
+            .filter(|value| !value.is_undefined());
+         let tint = patch
+            .get::<_, Value<'js>>("tint")
+            .ok()
+            .filter(|value| !value.is_undefined());
+         crate::rail::patch(id, |button| {
+            if let Some(icon) = icon {
+               let svg = icon.as_string().and_then(|svg| svg.to_string().ok());
+               button.icon = rail_icon(svg.as_deref());
+            }
+            if let Some(tooltip) = tooltip {
+               button.tooltip = tooltip;
+            }
+            if let Some(badge) = badge {
+               button.badge = parse_badge(&badge);
+            }
+            if let Some(tint) = tint {
+               button.tint = tint.as_number().map(to_argb);
+            }
+         });
+      })?,
+   )?;
+   Ok(remove)
+}
+
+fn set_server_rail_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   ui: &Object<'js>,
+) -> rquickjs::Result<()> {
+   let owner = plugin.to_owned();
+   ui.set(
+      "addServerRailButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_server_rail_button(&ctx, &owner, &options)
+      })?,
+   )
+}
+
+/// Runs the `onPress` of the rail button with `id`, off Discord's UI thread.
+pub fn press_rail_button(id: u64) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.rail_buttons.borrow();
+         let entry = list.iter().find(|entry| entry.id == id)?;
+         Some((entry.plugin.clone(), entry.on_press.clone()))
+      }) else {
+         return;
+      };
+      if let Err(err) = on_press.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] addServerRailButton onPress: {err}");
+      }
+   });
+}
+
 fn invoke_page_button(button_id: u64) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
@@ -819,6 +976,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   set_server_rail_button(ctx, plugin, &ui)?;
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",
