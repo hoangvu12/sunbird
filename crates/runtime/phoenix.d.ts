@@ -1303,6 +1303,36 @@ declare namespace Phoenix {
     update(patch: ButtonPatch): void;
   }
 
+  interface RailButtonOptions {
+    /// The plugin's own key for the button. Adding another with the same `id` replaces it.
+    id: string;
+    /// SVG markup, filled with the icon color (`currentColor` shapes take it). Without one, or
+    /// where icons cannot be drawn, the button shows the tooltip's initials.
+    icon?: string;
+    /// What the button is for. Shown as its initials when there is no icon.
+    tooltip: string;
+    /// A red pill on the button's corner: a count (hidden at 0, `99+` above 99) or a short label.
+    badge?: number | string;
+    /// 32-bit ARGB icon color.
+    tint?: number;
+    priority?: number;
+    onPress(): void;
+  }
+
+  interface RailButtonPatch {
+    icon?: string | null;
+    tooltip?: string;
+    /// `null` or `0` hides the badge.
+    badge?: number | string | null;
+    /// `null` resets to the default color.
+    tint?: number | null;
+  }
+
+  interface RailButtonRemover {
+    (): void;
+    update(patch: RailButtonPatch): void;
+  }
+
   interface PageButton {
     label: string;
     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
@@ -1341,6 +1371,9 @@ declare namespace Phoenix {
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// A square button in the server rail under Home, in `priority` order. Desktop only: on
+    /// mobile it draws nothing and the remover does nothing. Absent on runtimes from before it.
+    addServerRailButton?(options: RailButtonOptions): RailButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {

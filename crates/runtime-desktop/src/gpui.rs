@@ -1259,6 +1259,28 @@ pub fn discord_alloc(len: usize) -> Option<*mut u8> {
    (!ptr.is_null()).then_some(ptr)
 }
 
+/// `size` bytes aligned to `align` from Discord's own allocator, for what
+/// Discord frees with that layout, like a `Box<dyn Fn>`'s data.
+pub fn discord_alloc_aligned(align: usize, size: usize) -> Option<*mut u8> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: Discord's `alloc_or_oom(align, size)`.
+   let ptr = unsafe { (sym.alloc_or_oom)(align, size.max(1)) };
+   (!ptr.is_null()).then_some(ptr)
+}
+
+/// A registered icon of `px` pixels filled with `color`, as an `AnyElement`.
+pub fn svg_element(path: &'static str, px: f32, color: [f32; 4]) -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   let svg = SVG.get()?;
+   Some(svg_icon(&Builder { sym }, svg, path, px, color))
+}
+
+/// A `Div` holding one line of `text`.
+pub fn text_div(text: &str, color: [f32; 4], font_px: f32) -> Option<RawDiv> {
+   let sym = SYMBOLS.get()?;
+   Builder { sym }.text_line(text, color, font_px)
+}
+
 /// An `svg().path(path)` of `px` pixels filled with `color`, as an
 /// `AnyElement`.
 fn svg_icon(

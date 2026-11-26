@@ -4237,6 +4237,76 @@ fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + 
    })
 }
 
+/// The server rail's item renderer (`ui/rail/items.rs`), and a call only its
+/// Home case makes.
+///
+/// The rail is a list of items, `fn(sret, rail, index, ..) -> AnyElement`
+/// rendering one item, `match`ed on its kind through a jump table. The Home
+/// (DMs) case keys its element `rail-home`; the first call after that id is
+/// loaded runs only while Home renders, so a detour on it tells the entry
+/// detour the element it returns is Home's.
+#[derive(Clone, Copy, Debug)]
+pub struct ServerRail {
+   pub func: usize,
+   pub home: usize,
+}
+
+pub fn server_rail(image: &Image<'_>) -> Found<ServerRail> {
+   let anchors = image.find_bytes(b"rail-home");
+   let mut funcs = anchors
+      .iter()
+      .flat_map(|&anchor| lea_refs(image, anchor))
+      .filter_map(|lea| Some(image.function_bounds(lea)?.0))
+      .collect::<Vec<_>>();
+   funcs.sort_unstable();
+   funcs.dedup();
+   let func = one("server rail item", &funcs)?;
+   if !prologues(image).row.at(image, func) {
+      return Err("server rail item prologue changed".to_owned());
+   }
+   let lines = phoenix_hook::x86::disasm(
+      function_code(image, func, "server rail item")?,
+      func,
+      usize::MAX,
+   );
+   let id = lines
+      .iter()
+      .position(|line| line.target.is_some_and(|target| anchors.contains(&target)))
+      .ok_or("server rail home id load not found")?;
+   let call = lines[id + 1..]
+      .iter()
+      .take(8)
+      .find(|line| line.text.starts_with("call "))
+      .ok_or("server rail home call not found")?;
+   if callee(image, call).is_none() || !hookable(image, call) {
+      return Err("server rail home call cannot be hooked".to_owned());
+   }
+   Ok(ServerRail {
+      func,
+      home: call.addr,
+   })
+}
+
+/// The mouse-down listener Discord's overlay backdrop closes with, without
+/// the rest of [`modal`], for elements of our own that take presses.
+pub fn press_listener(image: &Image<'_>, div: &DivLayout) -> Found<Dismiss> {
+   let overlay_str = one(
+      "nav-overlay-popout-layer",
+      &image.find_bytes(b"nav-overlay-popout-layer"),
+   )?;
+   let overlay_lea = one(
+      "nav-overlay-popout-layer load",
+      &lea_refs(image, overlay_str),
+   )?;
+   let (start, end) = image
+      .function_bounds(overlay_lea)
+      .ok_or("Workspace::render_overlays has no unwind entry")?;
+   if !prologues(image).frame.at(image, start) {
+      return Err("Workspace::render_overlays prologue changed".to_owned());
+   }
+   backdrop_dismiss(image, start, end, div)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
