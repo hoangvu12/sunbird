@@ -427,6 +427,30 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                   )
                }),
          );
+         let row = |row: &desktop::ButtonRow| {
+            format!(
+               "{} (wrapper call {} to {}, div {:#x})",
+               at(row.render),
+               at(row.site),
+               at(row.wrapper),
+               row.div_size
+            )
+         };
+         report(
+            "composer buttons",
+            desktop::composer_buttons(image).map(|found| row(&found)),
+         );
+         report(
+            "header toolbar",
+            desktop::header_toolbar(image).map(|found| {
+               format!(
+                  "{}, channel [{}+{:#x}]",
+                  row(&found.row),
+                  desktop::Frame::of(abi),
+                  found.channel_slot
+               )
+            }),
+         );
       },
       Machine::Aarch64 if macho && image.file_name() == macos::EXECUTABLE => {
          report("access gate", macos::access_gate(image).map(at));

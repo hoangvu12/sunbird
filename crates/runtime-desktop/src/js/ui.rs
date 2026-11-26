@@ -26,6 +26,7 @@ use phoenix_runtime::{
          in_background,
       },
    },
+   local,
    store::{
       self,
       Cell,
@@ -41,11 +42,17 @@ use rquickjs::{
    Value,
    function::Opt,
 };
+use serde_json::value::RawValue;
 
 use crate::{
    accessories::{
       self,
       RenderedAccessory,
+   },
+   buttons::{
+      self,
+      Bar,
+      Drawn,
    },
    context_menu::{
       self,
@@ -114,6 +121,176 @@ impl DesktopAction<'_> {
          has_visible: self.visible.is_some(),
       }
    }
+}
+
+/// A `phoenix.ui.addHeaderButton` or `addComposerButton` registration.
+#[derive(Clone)]
+pub struct DesktopButton<'js> {
+   pub id:       u64,
+   pub plugin:   String,
+   pub bar:      Bar,
+   pub label:    String,
+   pub tint:     Option<u32>,
+   pub priority: i32,
+   pub on_press: Function<'js>,
+}
+
+/// Hands the detours what the registered buttons draw, highest priority first.
+pub fn sync_buttons(buttons: &[DesktopButton<'_>]) {
+   let mut sorted = buttons.iter().collect::<Vec<_>>();
+   sorted.sort_by_key(|button| std::cmp::Reverse(button.priority));
+   buttons::sync(
+      sorted
+         .into_iter()
+         .map(|button| {
+            Drawn {
+               id:    button.id,
+               bar:   button.bar,
+               label: button.label.clone(),
+               on:    button.tint.is_some(),
+            }
+         })
+         .collect(),
+   );
+}
+
+const fn button_api(bar: Bar) -> &'static str {
+   match bar {
+      Bar::Header => "addHeaderButton",
+      Bar::Composer => "addComposerButton",
+   }
+}
+
+/// `addHeaderButton` and `addComposerButton`, which differ only in the row.
+fn add_button<'js>(
+   ctx: &Ctx<'js>,
+   bar: Bar,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+   let label = options.get::<_, String>("label")?;
+   let tint = options.get::<_, Option<f64>>("tint")?.map(to_argb);
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+   {
+      let registry = ctx
+         .userdata::<Desktop<'js>>()
+         .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+      let mut list = registry.buttons.borrow_mut();
+      list.push(DesktopButton {
+         id,
+         plugin: plugin.to_owned(),
+         bar,
+         label,
+         tint,
+         priority,
+         on_press,
+      });
+      sync_buttons(&list);
+   }
+
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut list = registry.buttons.borrow_mut();
+         list.retain(|entry| entry.id != id);
+         sync_buttons(&list);
+      }
+   })?;
+   remove.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, patch: Opt<Object<'js>>| {
+            let Some(patch) = patch.0 else {
+               return Ok(());
+            };
+            let label = patch.get::<_, Option<String>>("label")?;
+            let tint = match patch.get::<_, Value<'js>>("tint")? {
+               value if value.is_null() => Some(None),
+               value => value.as_number().map(|color| Some(to_argb(color))),
+            };
+            if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+               let mut list = registry.buttons.borrow_mut();
+               if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                  if let Some(label) = label {
+                     entry.label = label;
+                  }
+                  if let Some(tint) = tint {
+                     entry.tint = tint;
+                  }
+               }
+               sync_buttons(&list);
+            }
+            Ok::<_, rquickjs::Error>(())
+         },
+      )?,
+   )?;
+   Ok(remove)
+}
+
+fn add_buttons<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+   for bar in [Bar::Header, Bar::Composer] {
+      let owner = plugin.to_owned();
+      ui.set(
+         button_api(bar),
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_button(&ctx, bar, &owner, &options)
+         })?,
+      )?;
+   }
+   Ok(())
+}
+
+/// The `UiContext` a button press hands its plugin.
+fn button_context<'js>(ctx: &Ctx<'js>, channel: Option<u64>) -> rquickjs::Result<Object<'js>> {
+   let arg = Object::new(ctx.clone())?;
+   let channel = channel.map(|id| id.to_string());
+   arg.set("channelId", channel.clone())?;
+   arg.set("currentUserId", current_user_id())?;
+   arg.set(
+      "reply",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| {
+         let channel = channel
+            .as_deref()
+            .ok_or_else(|| Exception::throw_message(&ctx, "no open channel to reply in"))?;
+         let embeds = RawValue::from_string("[]".to_owned())
+            .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+         let options = local::Options {
+            author:   "Phoenix",
+            guild_id: None,
+            embeds:   &embeds,
+         };
+         local::add(channel, &text, &options)
+            .ok_or_else(|| Exception::throw_message(&ctx, "this build has no MESSAGE_CREATE"))
+      })?,
+   )?;
+   Ok(arg)
+}
+
+/// Runs a header or composer button's `onPress(ctx)`.
+pub fn press_button(engine: &Engine, id: u64, channel: Option<u64>) {
+   engine.with(|ctx| {
+      let Some((plugin, bar, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.buttons.borrow();
+         let entry = list.iter().find(|entry| entry.id == id)?;
+         Some((entry.plugin.clone(), entry.bar, entry.on_press.clone()))
+      }) else {
+         return;
+      };
+      let arg = match button_context(&ctx, channel) {
+         Ok(arg) => arg,
+         Err(err) => {
+            log::error!("[{plugin}] {} context: {err}", button_api(bar));
+            return;
+         },
+      };
+      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         log::error!("[{plugin}] {} onPress: {err}", button_api(bar));
+      }
+   });
 }
 
 fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -474,7 +651,17 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    let msg_json = rows
       .ok()
       .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
-   let me_id = store::meta(&db, "me")
+   (msg_json, me_in(&db))
+}
+
+/// The signed-in user's id, from Phoenix's store.
+fn current_user_id() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   me_in(&store::database(&state.files_dir()).ok()?)
+}
+
+fn me_in(db: &std::path::Path) -> Option<String> {
+   store::meta(db, "me")
       .ok()
       .flatten()
       .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -482,8 +669,7 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
          val.get("id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-      });
-   (msg_json, me_id)
+      })
 }
 
 fn build_message_context<'js>(
@@ -985,11 +1171,11 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   add_buttons(ctx, plugin, &ui)?;
+
    // Graceful no-op shims for remaining mobile UI-op surfaces so cross-platform
    // plugins load without throwing on desktop.
    for slot_fn in [
-      "addHeaderButton",
-      "addComposerButton",
       "addProfileSection",
       "addProfileTab",
       "hide",

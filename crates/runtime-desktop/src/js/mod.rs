@@ -22,6 +22,7 @@ use crate::{
    js::ui::{
       DesktopAccessory,
       DesktopAction,
+      DesktopButton,
       DesktopMember,
       DesktopRailButton,
    },
@@ -48,6 +49,8 @@ pub struct Desktop<'js> {
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addServerRailButton` press handlers.
    pub rail_buttons:  RefCell<Vec<DesktopRailButton<'js>>>,
+   /// `phoenix.ui.addHeaderButton` and `addComposerButton` registrations.
+   pub buttons:       RefCell<Vec<DesktopButton<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -121,4 +124,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    buttons.retain(|entry| entry.plugin != name);
    drop(buttons);
    rail::remove(&gone);
+
+   let mut buttons = registry.buttons.borrow_mut();
+   let before_buttons = buttons.len();
+   buttons.retain(|entry| entry.plugin != name);
+   if buttons.len() != before_buttons {
+      crate::js::ui::sync_buttons(&buttons);
+   }
 }
