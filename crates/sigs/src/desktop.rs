@@ -1543,6 +1543,8 @@ pub fn message_row(image: &Image<'_>) -> Found<MessageRow> {
 /// `build_message_body`, and where its message and row colors sit.
 pub struct MessageBody {
    pub func:              usize,
+   /// Its entry, which the hook displaces.
+   pub prologue:          Prologue,
    pub msg_id_offset:     usize,
    pub row_colors_offset: usize,
 }
@@ -1560,12 +1562,18 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
    let mut found = lea_refs(image, anchor)
       .into_iter()
       .filter_map(|lea| Some(image.function_bounds(lea)?.0))
-      .filter(|&func| prologues(image).row.at(image, func))
       .filter(|&func| callers(image, func).contains(&render_row))
       .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
    let func = one("message body builder", &found)?;
+   // Win64 builds since November 2026 keep its frame under a page, so it no
+   // longer probes the stack with `__chkstk`.
+   let pro = prologues(image);
+   let prologue = [pro.row, pro.frame]
+      .into_iter()
+      .find(|prologue| prologue.at(image, func))
+      .ok_or("message body builder prologue changed")?;
    let head = image
       .read(func, 0x120)
       .ok_or("message body builder is unmapped")?;
@@ -1593,6 +1601,7 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
       .ok_or("message body row colors not found")?;
    Ok(MessageBody {
       func,
+      prologue,
       msg_id_offset,
       row_colors_offset,
    })
@@ -1674,6 +1683,23 @@ fn slot_of(operand: &str, base: &str) -> Option<usize> {
       || disp.parse().ok(),
       |hex| usize::from_str_radix(hex, 16).ok(),
    )
+}
+
+/// [`slot_of`], also taking slots below the base, like `[rbp-50h]`.
+fn signed_slot(operand: &str, base: &str) -> Option<isize> {
+   if let Some(slot) = slot_of(operand, base) {
+      return isize::try_from(slot).ok();
+   }
+   let below = operand
+      .strip_prefix('[')?
+      .strip_suffix(']')?
+      .strip_prefix(base)?
+      .strip_prefix('-')?;
+   let disp = below.strip_suffix('h').map_or_else(
+      || below.parse().ok(),
+      |hex| isize::from_str_radix(hex, 16).ok(),
+   )?;
+   Some(-disp)
 }
 
 /// The callee of the call `line` decodes: `call rel32`, or through a pointer
@@ -2223,10 +2249,19 @@ fn header_builder(image: &Image<'_>, func: usize, anchor: usize) -> Found<(usize
       .iter()
       .position(|line| line.target == Some(anchor))
       .ok_or("header app tag load not decoded")?;
-   let slot = lines[template.saturating_sub(8)..template]
-      .iter()
+   // The format argument is the slot's address, stored with `mov [args],reg`.
+   // Builders formatting the id twice keep the address in a callee-saved
+   // register from the first `lea reg,[frame+slot]`.
+   let slot = (template.saturating_sub(8)..template)
       .rev()
-      .find_map(|line| slot_of(line.text.strip_prefix("lea rax,")?, &base))
+      .find_map(|at| {
+         let (dest, reg) = lines[at].text.strip_prefix("mov ")?.split_once(',')?;
+         if !dest.starts_with('[') || reg.starts_with('[') {
+            return None;
+         }
+         let set = (0..at).rev().find(|&j| written(&lines[j]) == Some(reg))?;
+         slot_of(lines[set].text.strip_prefix(&format!("lea {reg},"))?, &base)
+      })
       .ok_or("header message id slot not found")?;
    let mut adds = Vec::new();
    for at in 1..lines.len() {
@@ -2262,9 +2297,47 @@ fn header_builder(image: &Image<'_>, func: usize, anchor: usize) -> Found<(usize
    Ok((slot, adds))
 }
 
-fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
+/// `(push_svg, color)` where `func` draws a node SVG leaf: `lea out,
+/// [frame+leaf]; ...; call svg_new`, then `mov dword ptr [frame+color],1` and
+/// the call pushing the leaf.
+fn leaf_push(image: &Image<'_>, func: usize, svg_new: usize) -> Option<(usize, usize)> {
    let abi = Abi::of(image);
    let base = Frame::of(abi).base();
+   let leaf_arg = format!("lea {},", reg_name(abi.arg(0)));
+   let lines = phoenix_hook::x86::disasm(
+      function_code(image, func, "message body").ok()?,
+      func,
+      usize::MAX,
+   );
+   lines
+      .iter()
+      .enumerate()
+      .filter(|(_, line)| callee(image, line) == Some(svg_new))
+      .find_map(|(at, _)| {
+         let leaf = lines[at.saturating_sub(8)..at]
+            .iter()
+            .rev()
+            .find_map(|line| signed_slot(line.text.strip_prefix(&leaf_arg)?, &base))?;
+         let after = &lines[at + 1..(at + 24).min(lines.len())];
+         let push = after.iter().find(|line| line.text.starts_with("call "))?;
+         let tag = after
+            .iter()
+            .take_while(|line| line.addr < push.addr)
+            .find_map(|line| {
+               signed_slot(
+                  line
+                     .text
+                     .strip_prefix("mov dword ptr ")?
+                     .strip_suffix(",1")?,
+                  &base,
+               )
+            })?;
+         Some((callee(image, push)?, usize::try_from(tag - leaf).ok()?))
+      })
+}
+
+fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
+   let abi = Abi::of(image);
    let mut svg_news = image
       .find_bytes(NODE_SVG)
       .into_iter()
@@ -2297,38 +2370,17 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
    svg_news.dedup();
    let svg_new = one("node svg_new", &svg_news)?;
 
-   // In the body: `lea out,[frame+leaf]; ...; call svg_new`, then
-   // `mov dword ptr [frame+color],1` and the call pushing the leaf.
-   let leaf_arg = format!("lea {},", reg_name(abi.arg(0)));
-   let lines = phoenix_hook::x86::disasm(
-      function_code(image, body, "message body")?,
-      body,
-      usize::MAX,
-   );
-   let (push_svg, svg_color) = lines
-      .iter()
-      .enumerate()
-      .filter(|(_, line)| callee(image, line) == Some(svg_new))
-      .find_map(|(at, _)| {
-         let leaf = lines[at.saturating_sub(8)..at]
-            .iter()
-            .rev()
-            .find_map(|line| slot_of(line.text.strip_prefix(&leaf_arg)?, &base))?;
-         let after = &lines[at + 1..(at + 24).min(lines.len())];
-         let push = after.iter().find(|line| line.text.starts_with("call "))?;
-         let tag = after
-            .iter()
-            .take_while(|line| line.addr < push.addr)
-            .find_map(|line| {
-               slot_of(
-                  line
-                     .text
-                     .strip_prefix("mov dword ptr ")?
-                     .strip_suffix(",1")?,
-                  &base,
-               )
-            })?;
-         Some((callee(image, push)?, tag.checked_sub(leaf)?))
+   // Builds since November 2026 move the avatar fallback into a helper only
+   // the body calls.
+   let (start, end) = image
+      .function_bounds(body)
+      .ok_or("message body has no unwind entry")?;
+   let (push_svg, svg_color) = leaf_push(image, body, svg_new)
+      .or_else(|| {
+         callees(image, start, end)
+            .into_iter()
+            .filter(|&func| callers(image, func) == HashSet::from([body]))
+            .find_map(|func| leaf_push(image, func, svg_new))
       })
       .ok_or("node SVG leaf push not found in the message body")?;
    if !(4..0x30).contains(&svg_color) {
@@ -3744,8 +3796,6 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
       .iter()
       .map(|&(start, end)| (start, decoded_calls(image, start, end, 600)))
       .collect();
-   let c_set: HashSet<usize> = set_c.iter().map(|&(start, _)| start).collect();
-
    // `text_get(out, field, app)` opens with `lea arg0, [app + entities]` for
    // `EntityMap::get`, which tells it from `Entity::read(entity, app)` that
    // ELF builds keep out of line.
@@ -3758,41 +3808,47 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
             .map(|w| usize::from(w[3]))
       })
    };
-   // `text_get` is the member of C called by the most other members of C (>= 3).
-   let mut caller_counts: HashMap<usize, usize> = HashMap::new();
-   for (func, calls) in &c_calls {
-      let mut seen = HashSet::new();
-      for &(_, callee) in calls {
-         if callee != *func
-            && c_set.contains(&callee)
-            && seen.insert(callee)
-            && app_entities_of(callee).is_some()
-         {
-            *caller_counts.entry(callee).or_default() += 1;
-         }
-      }
-   }
-   let mut ranked: Vec<(usize, usize)> = caller_counts
-      .into_iter()
-      .filter(|&(_, count)| count >= 3)
-      .map(|(func, count)| (count, func))
-      .collect();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   let text_get = clear_winner("FieldState text_get", &ranked, 2)?;
-
-   let text_get_calls = &c_calls
+   let calls_of = |func: usize| {
+      image
+         .function_bounds(func)
+         .filter(|&(start, _)| start == func)
+         .map(|(start, end)| decoded_calls(image, start, end, 600))
+   };
+   // A `set_value` in C opens `[SharedString::from, text_get, ...]`, and
+   // `text_get` ends in that same `SharedString::from`. `text_get` itself may
+   // fall outside C, where COFF loads the panic's verb and type name as two
+   // literals.
+   let mut text_gets: Vec<(usize, Vec<(usize, usize)>)> = c_calls
       .iter()
-      .find(|(f, _)| *f == text_get)
-      .ok_or("text_get missing from set C")?
-      .1;
+      .filter_map(|(_, calls)| {
+         let (&(_, from), &(_, get)) = (calls.first()?, calls.get(1)?);
+         if from == get || app_entities_of(get).is_none() {
+            return None;
+         }
+         let get_calls = calls_of(get)?;
+         let entity_map_get = get_calls.first()?.1;
+         (entity_map_get != from && get_calls.iter().skip(1).any(|&(_, callee)| callee == from))
+            .then_some((get, get_calls))
+      })
+      .collect();
+   text_gets.sort_unstable_by_key(|(func, _)| *func);
+   text_gets.dedup_by_key(|(func, _)| *func);
+   let [(text_get, text_get_calls)] = &text_gets[..] else {
+      return Err(format!(
+         "FieldState text_get matched {} functions",
+         text_gets.len()
+      ));
+   };
+   let text_get = *text_get;
    let entity_map_get = text_get_calls
       .first()
       .ok_or("text_get has no EntityMap::get call")?
       .1;
 
-   // `set_value` is the member of C whose calls start `[SharedString::from,
-   // text_get, ...]`, clears `pending_value` (`mov byte [reg + d8], 0xff`) and
-   // updates the `RichTextState` entity by type name (its length in arg 3).
+   // `set_value::<&str>(field, ptr, len, window, cx)` is the caller of
+   // `text_get` whose calls start `[SharedString::from, text_get, ...]`, clears
+   // `pending_value` (`mov byte [reg + d8], 0xff`) and updates the
+   // `RichTextState` entity by type name (its length in arg 3).
    let rts_len =
       u8::try_from(READ_PANIC.len() - b"read".len()).map_err(|_| "RichTextState name too long")?;
    let len_loads = imm_loads(abi.arg(3), rts_len);
@@ -3801,9 +3857,13 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
          .iter()
          .any(|load| code.windows(load.len()).any(|w| w == load.as_slice()))
    };
-   let set_value_hits: Vec<(usize, &Vec<(usize, usize)>)> = c_calls
-      .iter()
-      .filter(|(func, calls)| {
+   let mut text_get_callers: Vec<usize> = callers(image, text_get).into_iter().collect();
+   text_get_callers.sort_unstable();
+   let set_value_hits: Vec<(usize, Vec<(usize, usize)>)> = text_get_callers
+      .into_iter()
+      .filter_map(|func| {
+         let (start, end) = image.function_bounds(func)?;
+         let calls = decoded_calls(image, start, end, 600);
          // `SharedString::from(&str)`, which `text_get` ends with too. ELF
          // keeps `set_value::<String>` beside it, which converts first.
          if calls.len() < 4
@@ -3813,28 +3873,28 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
                .iter()
                .any(|&(_, callee)| callee == calls[0].1)
          {
-            return false;
+            return None;
          }
-         let Some((start, end)) = image.function_bounds(*func) else {
-            return false;
-         };
-         let Some(body) = image.read(start, end - start) else {
-            return false;
-         };
+         let body = image.read(start, end - start)?;
+         // The text arrives as `(ptr, len)` and goes on to `SharedString::from`
+         // untouched. Win64's `set_value::<&String>` reads it through arg 1.
+         let text = phoenix_hook::x86::arg_use(abi, 1, body, start);
+         if text.extent != 0 || text.calls.first().is_none_or(|args| args[1] != Some(0)) {
+            return None;
+         }
          // ELF repeats the store on the unwind path.
          let mut stores = none_stores(body);
          stores.dedup();
-         stores.len() == 1 && loads_len(body)
+         (stores.len() == 1 && loads_len(body)).then_some((start, calls))
       })
-      .map(|(f, calls)| (*f, calls))
       .collect();
-   if set_value_hits.len() != 1 {
+   let [(set_value, sv_calls)] = &set_value_hits[..] else {
       return Err(format!(
          "FieldState::set_value matched {} functions",
          set_value_hits.len()
       ));
-   }
-   let (set_value, sv_calls) = set_value_hits[0];
+   };
+   let set_value = *set_value;
 
    // `arc_drop_slow` is called right after `lock dec qword ptr [rax]` (`F0 48 FF
    // 08`).
