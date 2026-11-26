@@ -4218,3 +4218,12 @@ mod tests {
       assert_eq!(slot_of("[rsp+rax]", "rsp"), None);
    }
 }
+
+mod buttons;
+
+pub use buttons::{
+   ButtonRow,
+   HeaderToolbar,
+   composer_buttons,
+   header_toolbar,
+};
