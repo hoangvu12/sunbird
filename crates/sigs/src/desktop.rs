@@ -4657,6 +4657,7 @@ mod buttons;
 pub use buttons::{
    ButtonRow,
    HeaderToolbar,
+   bundled_icons,
    composer_buttons,
    header_toolbar,
 };

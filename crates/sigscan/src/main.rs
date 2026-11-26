@@ -296,6 +296,10 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
          );
          report("asset loader", desktop::asset_load(image).map(at));
+         report(
+            "bundled icons",
+            desktop::bundled_icons(image).map(|icons| format!("{} icons", icons.len())),
+         );
          let row = desktop::message_row(image);
          report(
             "message row",

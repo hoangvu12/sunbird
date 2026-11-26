@@ -6,7 +6,8 @@
 //! renderer's entry detour then wraps the element it returned in a column with
 //! the plugin buttons under it. Each button is a `Div` taking presses through
 //! the mouse-down listener Discord's overlay backdrop closes with
-//! ([`desktop::press_listener`]).
+//! ([`desktop::press_listener`]), which [`listen`] also lends the header and
+//! composer buttons.
 
 use std::{
    cell::Cell,
@@ -113,16 +114,10 @@ pub fn install(image: &Image<'static>) {
       log::warn!("desktop rail: GPUI text/push primitives unavailable, skipping");
       return;
    }
-   let Some(layout) = gpui::layout() else {
+   if let Err(err) = install_press(image) {
+      log::warn!("desktop rail: {err}, skipping");
       return;
-   };
-   let press = match desktop::press_listener(image, &layout.div) {
-      Ok(press) => press,
-      Err(err) => {
-         log::warn!("desktop rail: {err}, skipping");
-         return;
-      },
-   };
+   }
    let rail = match desktop::server_rail(image) {
       Ok(rail) => rail,
       Err(err) => {
@@ -130,17 +125,6 @@ pub fn install(image: &Image<'static>) {
          return;
       },
    };
-   // SAFETY: shape-checked by `sigs`: Discord's own listener push and
-   // `Hitbox::is_hovered`.
-   let _ = PRESS.set(unsafe {
-      PressSymbols {
-         push:                 std::mem::transmute::<usize, ListenerPushFn>(press.listener_push),
-         is_hovered:           std::mem::transmute::<usize, IsHoveredFn>(press.hitbox_is_hovered),
-         interactivity:        layout.div.interactivity,
-         mouse_down_listeners: press.mouse_down_listeners,
-         propagate_event:      press.propagate_event,
-      }
-   });
 
    let Some(target) = image
       .read(rail.home, 6)
@@ -183,6 +167,32 @@ pub fn install(image: &Image<'static>) {
       rail.func,
       rail.home
    );
+}
+
+/// Resolves the press listener [`listen`] pushes, once.
+pub fn install_press(image: &Image<'_>) -> Result<(), String> {
+   if PRESS.get().is_some() {
+      return Ok(());
+   }
+   let layout = gpui::layout().ok_or("no GPUI layout")?;
+   let press = desktop::press_listener(image, &layout.div)?;
+   // SAFETY: shape-checked by `sigs`: Discord's own listener push and
+   // `Hitbox::is_hovered`.
+   let _ = PRESS.set(unsafe {
+      PressSymbols {
+         push:                 std::mem::transmute::<usize, ListenerPushFn>(press.listener_push),
+         is_hovered:           std::mem::transmute::<usize, IsHoveredFn>(press.hitbox_is_hovered),
+         interactivity:        layout.div.interactivity,
+         mouse_down_listeners: press.mouse_down_listeners,
+         propagate_event:      press.propagate_event,
+      }
+   });
+   Ok(())
+}
+
+/// Whether [`listen`] can make elements take presses.
+pub fn press_ready() -> bool {
+   PRESS.get().is_some()
 }
 
 /// Adds or replaces the button with `button.id`.
@@ -319,7 +329,7 @@ fn button_row(button: &RailButton) -> Option<RawDiv> {
    if let Some(badge) = button.badge.as_deref().and_then(badge_pill) {
       slot = gpui::push_div(slot, badge);
    }
-   if !listen(&mut slot, button.id) {
+   if !listen(&mut slot, button.id, rail_pressed) {
       return None;
    }
    Some(gpui::push_div(row, slot))
@@ -360,8 +370,8 @@ fn acronym(tooltip: &str) -> String {
 
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: noop_drop as *const c_void,
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
+   size:          size_of::<Listener>(),
+   align:         align_of::<Listener>(),
    call_once:     rail_press as *const c_void,
    call_mut:      rail_press as *const c_void,
    call:          rail_press as *const c_void,
@@ -370,9 +380,24 @@ static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
 
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
-/// Pushes a listener holding `id` into `div`'s mouse-down listeners, which
-/// also gives `div` a hitbox. The data is Discord's to free with the listener.
-fn listen(div: &mut RawDiv, id: u64) -> bool {
+fn rail_pressed(id: u64) {
+   let _ = std::thread::Builder::new()
+      .name("sunbird-rail".to_owned())
+      .spawn(move || crate::js::ui::press_rail_button(id));
+}
+
+/// What a listener keeps: the id it hands `pressed`, which runs on Discord's
+/// UI thread and must not wait on plugins.
+#[repr(C)]
+struct Listener {
+   id:      u64,
+   pressed: fn(u64),
+}
+
+/// Pushes a listener into `div`'s mouse-down listeners that calls `pressed`
+/// with `id` on a press, which also gives `div` a hitbox. The data is
+/// Discord's to free with the listener.
+pub fn listen(div: &mut RawDiv, id: u64, pressed: fn(u64)) -> bool {
    let Some(sym) = PRESS.get() else {
       return false;
    };
@@ -387,13 +412,16 @@ fn listen(div: &mut RawDiv, id: u64) -> bool {
    if interactivity.is_null() {
       return false;
    }
-   let Some(data) = gpui::discord_alloc_aligned(align_of::<u64>(), size_of::<u64>()) else {
+   let Some(data) = gpui::discord_alloc_aligned(align_of::<Listener>(), size_of::<Listener>())
+   else {
       return false;
    };
-   // SAFETY: `data` holds 8 bytes aligned to 8; `push` is Discord's own
+   // SAFETY: `data` holds a `Listener`, aligned for it; `push` is Discord's own
    // `Vec<Box<dyn ..>>::push`, which takes the box.
    unsafe {
-      data.cast::<u64>().write_unaligned(id);
+      data
+         .cast::<Listener>()
+         .write_unaligned(Listener { id, pressed });
       (sym.push)(
          interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
          data,
@@ -406,7 +434,7 @@ fn listen(div: &mut RawDiv, id: u64) -> bool {
 /// Rust ABI like the `Fn::call` slot it fills: on Linux `extern "C"` would
 /// assume the caller widened `phase`, which Rust callers do not.
 unsafe fn rail_press(
-   data: *const u64,
+   data: *const Listener,
    _event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
@@ -425,14 +453,12 @@ unsafe fn rail_press(
          return;
       }
       // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`, and
-      // `data` the id `listen` stored.
-      let id = unsafe {
+      // `data` the `Listener` `listen` stored.
+      let listener = unsafe {
          app.add(sym.propagate_event).write(0);
-         data.read()
+         data.read_unaligned()
       };
-      let _ = std::thread::Builder::new()
-         .name("sunbird-rail".to_owned())
-         .spawn(move || crate::js::ui::press_rail_button(id));
+      (listener.pressed)(listener.id);
    });
 }
 
