@@ -264,6 +264,27 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
          report(
+            "server rail",
+            desktop::server_rail(image)
+               .map(|rail| format!("{} (home call {})", at(rail.func), at(rail.home))),
+         );
+         report(
+            "press listener",
+            layouts
+               .as_ref()
+               .map_err(|_| "needs the layouts".to_owned())
+               .and_then(|layouts| desktop::press_listener(image, &layouts.div))
+               .map(|found| {
+                  format!(
+                     "mouse_down=+{:#x}, push={}, is_hovered={}, propagate=+{:#x}",
+                     found.mouse_down_listeners,
+                     at(found.listener_push),
+                     at(found.hitbox_is_hovered),
+                     found.propagate_event
+                  )
+               }),
+         );
+         report(
             "svg builders",
             desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
          );
