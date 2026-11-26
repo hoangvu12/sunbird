@@ -1,11 +1,11 @@
-//! Native GPUI message context menu (`phoenix.ui.addMessageAction`) for
-//! Desktop Phoenix.
+//! Plugin items in Desktop Phoenix's native GPUI context menus
+//! (`phoenix.ui.addMessageAction` and `phoenix.ui.addContextMenuItem`).
 //!
-//! Hooks Discord's `MessageContextMenu` item builder (called by both the
-//! right-click context menu and the `...` message action popover), reads
-//! `message_id` and `channel_id` from the input before Discord consumes it,
-//! and appends a native `MenuItem::Separator` plus each visible plugin
-//! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback.
+//! Hooks each menu's item builder (`MessageContextMenu` serves both the
+//! right-click menu and the `...` popover), reads what the menu is about from
+//! the builder's arguments before Discord consumes them, and appends a native
+//! `MenuItem::Separator` plus each visible plugin `MenuItem::Action` with a
+//! native `Rc<dyn Fn>` click callback.
 
 use std::{
    collections::{
@@ -21,6 +21,7 @@ use std::{
       PoisonError,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -30,10 +31,14 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop::{
-   self,
-   MenuLayout,
-   layout,
+use phoenix_sigs::{
+   Found,
+   desktop::{
+      self,
+      MenuBuilder,
+      MenuLayout,
+      layout,
+   },
 };
 
 use crate::gpui::{
@@ -71,30 +76,107 @@ type WithIconFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u16) 
 type WithColorFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u8) -> *mut RawMenuItem;
 type VecPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
 
-struct MenuSymbols {
+/// The `MenuItem` builders every menu's plugin items are made with, decoded
+/// from `MessageContextMenu`.
+struct ItemSymbols {
+   props_new:  PropsNewFn,
+   with_id:    WithIdFn,
+   with_icon:  WithIconFn,
+   with_color: WithColorFn,
+   vec_push:   VecPushFn,
+   layout:     MenuLayout,
+}
+
+struct MessageSymbols {
    orig_build:        BuildMenuFn,
    msg_ptr_offset:    usize,
    msg_id_offset:     usize,
    channel_id_offset: usize,
-   props_new:         PropsNewFn,
-   with_id:           WithIdFn,
-   with_icon:         WithIconFn,
-   with_color:        WithColorFn,
-   vec_push:          VecPushFn,
-   layout:            MenuLayout,
 }
 
 // SAFETY: function pointers and plain struct offsets into `Discord.exe`.
-unsafe impl Send for MenuSymbols {}
-unsafe impl Sync for MenuSymbols {}
+unsafe impl Send for ItemSymbols {}
+unsafe impl Sync for ItemSymbols {}
+unsafe impl Send for MessageSymbols {}
+unsafe impl Sync for MessageSymbols {}
 
-static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
+static ITEM_SYMS: OnceLock<ItemSymbols> = OnceLock::new();
+static MESSAGE_SYMS: OnceLock<MessageSymbols> = OnceLock::new();
 
-/// Snapshot of one registered `phoenix.ui.addMessageAction` item, read on the
-/// GPUI thread when a message context menu opens.
+/// A native context menu plugin items can join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKind {
+   Message,
+   User,
+   Guild,
+   Channel,
+   Role,
+}
+
+impl MenuKind {
+   pub const ALL: [Self; 5] = [
+      Self::Message,
+      Self::User,
+      Self::Guild,
+      Self::Channel,
+      Self::Role,
+   ];
+
+   /// The key of its handle in `phoenix.ui.menus`.
+   pub const fn key(self) -> &'static str {
+      match self {
+         Self::Message => "message",
+         Self::User => "user",
+         Self::Guild => "guild",
+         Self::Channel => "channel",
+         Self::Role => "role",
+      }
+   }
+
+   const fn index(self) -> usize {
+      self as usize
+   }
+}
+
+/// What a menu was opened on, read from its builder's arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum MenuTarget {
+   Message { message: u64, channel: u64 },
+   User { user: u64, guild: Option<u64> },
+   Guild { guild: u64 },
+   Channel { channel: u64 },
+   Role { role: u64 },
+}
+
+impl MenuTarget {
+   pub const fn kind(self) -> MenuKind {
+      match self {
+         Self::Message { .. } => MenuKind::Message,
+         Self::User { .. } => MenuKind::User,
+         Self::Guild { .. } => MenuKind::Guild,
+         Self::Channel { .. } => MenuKind::Channel,
+         Self::Role { .. } => MenuKind::Role,
+      }
+   }
+}
+
+/// The menus whose builders were hooked on this build.
+static HOOKED: [AtomicBool; MenuKind::ALL.len()] = [const { AtomicBool::new(false) }; 5];
+
+/// The menus plugin items can join on this build.
+pub fn available() -> Vec<MenuKind> {
+   MenuKind::ALL
+      .into_iter()
+      .filter(|kind| HOOKED[kind.index()].load(Ordering::Acquire))
+      .collect()
+}
+
+/// Snapshot of one registered plugin menu item, read on the GPUI thread when
+/// a context menu opens.
 #[derive(Clone, Debug)]
 pub struct ActionMeta {
    pub id:          u64,
+   pub kind:        MenuKind,
    pub label:       String,
    pub icon:        Option<String>,
    pub danger:      bool,
@@ -102,16 +184,20 @@ pub struct ActionMeta {
    pub has_visible: bool,
 }
 
-static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// How many registered items each menu has.
+static ACTIVE: [AtomicUsize; MenuKind::ALL.len()] = [const { AtomicUsize::new(0) }; 5];
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// Maps an opaque click token stored inside `RcInner::action_id` to the
-/// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
+fn active(kind: MenuKind) -> bool {
+   ACTIVE[kind.index()].load(Ordering::Acquire) > 0
+}
+
+/// Maps an opaque click token stored inside `RcInner::action_id` to the item
+/// and menu target to invoke when the user clicks it.
 #[derive(Clone, Copy)]
 struct PendingClick {
-   action:  u64,
-   message: u64,
-   channel: u64,
+   action: u64,
+   target: MenuTarget,
 }
 
 const MAX_PENDING_CLICKS: usize = 512;
@@ -140,15 +226,18 @@ static MENU_ACTION_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
-/// Updates the menu-thread snapshot of registered `addMessageAction` entries.
+/// Updates the menu-thread snapshot of registered menu items.
 pub fn sync_actions(mut items: Vec<ActionMeta>) {
    items.sort_by_key(|item| (item.priority, item.id));
-   let len = items.len();
+   for kind in MenuKind::ALL {
+      let count = items.iter().filter(|item| item.kind == kind).count();
+      ACTIVE[kind.index()].store(count, Ordering::Release);
+   }
+   let any = !items.is_empty();
    if let Ok(mut guard) = ACTIONS.write() {
       *guard = items;
    }
-   ACTIVE_COUNT.store(len, Ordering::Release);
-   if len > 0 {
+   if any {
       ensure_worker();
    }
 }
@@ -161,12 +250,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .spawn(move || {
             while let Ok(click) = rx.recv() {
                if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::invoke_message_action(
-                     &engine,
-                     click.action,
-                     click.message,
-                     click.channel,
-                  );
+                  crate::js::ui::invoke_menu_action(&engine, click.action, click.target);
                }
             }
          });
@@ -226,7 +310,9 @@ fn map_icon(icon: Option<&str>) -> Option<u16> {
    }
 }
 
-/// Locates and hooks `MessageContextMenu` from `DllMain`.
+/// Locates and hooks every context menu builder from `DllMain`. The other
+/// menus build their items with `MessageContextMenu`'s builders, so they stay
+/// off when it is not found.
 pub fn install(image: &Image<'static>) {
    let menu = match desktop::message_context_menu(image) {
       Ok(menu) => menu,
@@ -235,11 +321,27 @@ pub fn install(image: &Image<'static>) {
          return;
       },
    };
+   // SAFETY: every address was validated by `desktop::message_context_menu`.
+   let items = unsafe {
+      ItemSymbols {
+         props_new:  std::mem::transmute::<usize, PropsNewFn>(menu.props_new),
+         with_id:    std::mem::transmute::<usize, WithIdFn>(menu.with_id),
+         with_icon:  std::mem::transmute::<usize, WithIconFn>(menu.with_icon),
+         with_color: std::mem::transmute::<usize, WithColorFn>(menu.with_color),
+         vec_push:   std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
+         layout:     menu.layout,
+      }
+   };
+   let _ = ITEM_SYMS.set(items);
+   install_message(image, &menu);
+   install_builders(image);
+}
 
+fn install_message(image: &Image<'static>, menu: &desktop::MessageContextMenu) {
    let pro = desktop::Prologues::of(phoenix_hook::x86::Abi::of(image)).row;
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `build_context_menu_detour` matches `MessageContextMenu`'s 8-arg sret ABI.
-   let trampoline = match unsafe {
+   match unsafe {
       image.hook_entry(
          menu.build_fn,
          pro.pattern,
@@ -247,39 +349,188 @@ pub fn install(image: &Image<'static>) {
          build_context_menu_detour as *const () as usize,
       )
    } {
-      Ok(trampoline) => trampoline,
-      Err(err) => {
-         log::warn!("desktop context menu: hook failed: {err}");
-         return;
+      Ok(trampoline) => {
+         // SAFETY: the trampoline runs `MessageContextMenu`'s displaced entry.
+         let orig_build = unsafe { std::mem::transmute::<usize, BuildMenuFn>(trampoline) };
+         let _ = MESSAGE_SYMS.set(MessageSymbols {
+            orig_build,
+            msg_ptr_offset: menu.msg_ptr_offset,
+            msg_id_offset: menu.msg_id_offset,
+            channel_id_offset: menu.channel_id_offset,
+         });
+         HOOKED[MenuKind::Message.index()].store(true, Ordering::Release);
+         log::info!(
+            "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch \
+             +{:#x}) {:x?}",
+            menu.build_fn,
+            menu.msg_ptr_offset,
+            menu.msg_id_offset,
+            menu.channel_id_offset,
+            menu.layout,
+         );
       },
-   };
+      Err(err) => log::warn!("desktop context menu: hook failed: {err}"),
+   }
+}
 
-   // SAFETY: every address was validated by `desktop::message_context_menu`.
-   let syms = unsafe {
-      MenuSymbols {
-         orig_build:        std::mem::transmute::<usize, BuildMenuFn>(trampoline),
-         msg_ptr_offset:    menu.msg_ptr_offset,
-         msg_id_offset:     menu.msg_id_offset,
-         channel_id_offset: menu.channel_id_offset,
-         props_new:         std::mem::transmute::<usize, PropsNewFn>(menu.props_new),
-         with_id:           std::mem::transmute::<usize, WithIdFn>(menu.with_id),
-         with_icon:         std::mem::transmute::<usize, WithIconFn>(menu.with_icon),
-         with_color:        std::mem::transmute::<usize, WithColorFn>(menu.with_color),
-         vec_push:          std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
-         layout:            menu.layout,
+/// Hooks the user, server, channel and role menus each build has.
+fn install_builders(image: &Image<'static>) {
+   let builders: [(MenuKind, Found<MenuBuilder>, usize, &OnceLock<BuildMenuFn>); 4] = [
+      (
+         MenuKind::User,
+         desktop::user_context_menu(image),
+         user_menu_detour as *const () as usize,
+         &USER_ORIG,
+      ),
+      (
+         MenuKind::Guild,
+         desktop::guild_context_menu(image),
+         guild_menu_detour as *const () as usize,
+         &GUILD_ORIG,
+      ),
+      (
+         MenuKind::Channel,
+         desktop::channel_context_menu(image),
+         channel_menu_detour as *const () as usize,
+         &CHANNEL_ORIG,
+      ),
+      (
+         MenuKind::Role,
+         desktop::role_context_menu(image),
+         role_menu_detour as *const () as usize,
+         &ROLE_ORIG,
+      ),
+   ];
+   for (kind, found, detour, orig) in builders {
+      let builder = match found {
+         Ok(builder) => builder,
+         Err(err) => {
+            log::warn!("desktop {} menu: {err}, skipping", kind.key());
+            continue;
+         },
+      };
+      // SAFETY: runs from `prepare` before Discord threads execute; each
+      // detour forwards the builder's four register and four stack arguments.
+      match unsafe {
+         image.hook_entry(
+            builder.build_fn,
+            builder.prologue.pattern,
+            builder.prologue.len,
+            detour,
+         )
+      } {
+         Ok(trampoline) => {
+            // SAFETY: the trampoline runs the builder's displaced entry.
+            let _ = orig.set(unsafe { std::mem::transmute::<usize, BuildMenuFn>(trampoline) });
+            HOOKED[kind.index()].store(true, Ordering::Release);
+            log::info!(
+               "desktop {} menu: hooked @ {:#x}",
+               kind.key(),
+               builder.build_fn
+            );
+         },
+         Err(err) => log::warn!("desktop {} menu: hook failed: {err}", kind.key()),
+      }
+   }
+}
+
+static USER_ORIG: OnceLock<BuildMenuFn> = OnceLock::new();
+static GUILD_ORIG: OnceLock<BuildMenuFn> = OnceLock::new();
+static CHANNEL_ORIG: OnceLock<BuildMenuFn> = OnceLock::new();
+static ROLE_ORIG: OnceLock<BuildMenuFn> = OnceLock::new();
+
+/// What a hooked builder's arguments say its menu is about, or `None` when
+/// they do not hold a usable id.
+fn read_target(kind: MenuKind, a1: *const c_void, a2: usize, a3: usize) -> Option<MenuTarget> {
+   let id = a1 as u64;
+   let target = match kind {
+      // `Option<GuildId>` comes as a register pair: the tag's low bit, then
+      // the id.
+      MenuKind::User => {
+         MenuTarget::User {
+            user:  id,
+            guild: (a2 & 1 == 1 && a3 != 0).then_some(a3 as u64),
+         }
+      },
+      MenuKind::Guild => MenuTarget::Guild { guild: id },
+      MenuKind::Channel => MenuTarget::Channel { channel: id },
+      // The pill's closure takes its environment, the role id alone.
+      MenuKind::Role => {
+         if a1.is_null() || !a1.cast::<u64>().is_aligned() {
+            return None;
+         }
+         // SAFETY: the closure's environment is a live `RoleId`.
+         let role = unsafe { a1.cast::<u64>().read() };
+         MenuTarget::Role { role }
+      },
+      MenuKind::Message => return None,
+   };
+   let primary = match target {
+      MenuTarget::User { user, .. } => user,
+      MenuTarget::Guild { guild } => guild,
+      MenuTarget::Channel { channel } => channel,
+      MenuTarget::Role { role } => role,
+      MenuTarget::Message { message, .. } => message,
+   };
+   (primary != 0).then_some(target)
+}
+
+/// Runs a hooked builder through `orig` and appends the plugin items for what
+/// its menu is about.
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_with_items(
+   kind: MenuKind,
+   orig: &OnceLock<BuildMenuFn>,
+   sret: *mut RawMenuVec,
+   a1: *const c_void,
+   a2: usize,
+   a3: usize,
+   stack: [u64; 4],
+) -> *mut RawMenuVec {
+   let Some(&orig) = orig.get() else {
+      return sret;
+   };
+   // Read before the call, which consumes what the arguments point at.
+   let target = if active(kind) {
+      read_target(kind, a1, a2, a3)
+   } else {
+      None
+   };
+   let [s0, s1, s2, s3] = stack;
+   // SAFETY: forwards all arguments verbatim to the original builder.
+   let out = unsafe { orig(sret, a1, a2, a3, s0, s1, s2, s3) };
+   if let Some(target) = target
+      && !sret.is_null()
+      && let Some(syms) = ITEM_SYMS.get()
+   {
+      let _ = std::panic::catch_unwind(|| append_plugin_actions(syms, sret, target));
+   }
+   out
+}
+
+macro_rules! menu_detour {
+   ($name:ident, $kind:expr, $orig:ident) => {
+      #[allow(clippy::too_many_arguments)]
+      unsafe extern "C" fn $name(
+         sret: *mut RawMenuVec,
+         a1: *const c_void,
+         a2: usize,
+         a3: usize,
+         s0: u64,
+         s1: u64,
+         s2: u64,
+         s3: u64,
+      ) -> *mut RawMenuVec {
+         // SAFETY: Discord calls the hooked builder with its own arguments.
+         unsafe { build_with_items($kind, &$orig, sret, a1, a2, a3, [s0, s1, s2, s3]) }
       }
    };
-   let _ = MENU_SYMS.set(syms);
-   log::info!(
-      "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch +{:#x}) \
-       {:x?}",
-      menu.build_fn,
-      menu.msg_ptr_offset,
-      menu.msg_id_offset,
-      menu.channel_id_offset,
-      menu.layout,
-   );
 }
+
+menu_detour!(user_menu_detour, MenuKind::User, USER_ORIG);
+menu_detour!(guild_menu_detour, MenuKind::Guild, GUILD_ORIG);
+menu_detour!(channel_menu_detour, MenuKind::Channel, CHANNEL_ORIG);
+menu_detour!(role_menu_detour, MenuKind::Role, ROLE_ORIG);
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn build_context_menu_detour(
@@ -292,13 +543,13 @@ unsafe extern "C" fn build_context_menu_detour(
    s2: u64,
    s3: u64,
 ) -> *mut RawMenuVec {
-   let Some(syms) = MENU_SYMS.get() else {
+   let Some(syms) = MESSAGE_SYMS.get() else {
       return sret;
    };
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
-   let (message_id, channel_id) = if ACTIVE_COUNT.load(Ordering::Acquire) > 0 && !input.is_null() {
+   let (message_id, channel_id) = if active(MenuKind::Message) && !input.is_null() {
       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
       // decoded from `MessageContextMenu` and its permission check callee.
       unsafe {
@@ -326,12 +577,17 @@ unsafe extern "C" fn build_context_menu_detour(
    // SAFETY: forwards all arguments verbatim to the original menu builder.
    let out = unsafe { (syms.orig_build)(sret, input, a2, a3, s0, s1, s2, s3) };
 
-   if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+   if message_id == 0 || sret.is_null() || !active(MenuKind::Message) {
       return out;
    }
-
+   let Some(items) = ITEM_SYMS.get() else {
+      return out;
+   };
    let _ = std::panic::catch_unwind(|| {
-      append_plugin_actions(syms, sret, message_id, channel_id);
+      append_plugin_actions(items, sret, MenuTarget::Message {
+         message: message_id,
+         channel: channel_id,
+      });
    });
    out
 }
@@ -375,15 +631,27 @@ pub fn menu_message(id: u64) -> Option<String> {
    json
 }
 
-fn append_plugin_actions(
-   syms: &MenuSymbols,
-   vec: *mut RawMenuVec,
-   message_id: u64,
-   channel_id: u64,
-) {
-   let actions: Vec<ActionMeta> = ACTIONS
-      .read()
-      .map_or_else(|_| Vec::new(), |guard| guard.clone());
+/// The element id of a plugin item. Message items keep the id they had
+/// before the other menus.
+fn item_id(kind: MenuKind, action: u64) -> String {
+   match kind {
+      MenuKind::Message => format!("sunbird-msg-action-{action}"),
+      _ => format!("sunbird-{}-menu-{action}", kind.key()),
+   }
+}
+
+fn append_plugin_actions(syms: &ItemSymbols, vec: *mut RawMenuVec, target: MenuTarget) {
+   let kind = target.kind();
+   let actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+      |_| Vec::new(),
+      |guard| {
+         guard
+            .iter()
+            .filter(|action| action.kind == kind)
+            .cloned()
+            .collect()
+      },
+   );
    if actions.is_empty() {
       return;
    }
@@ -394,9 +662,8 @@ fn append_plugin_actions(
          if !action.has_visible {
             return true;
          }
-         phoenix_runtime::engine().is_none_or(|engine| {
-            crate::js::ui::check_action_visible(&engine, action.id, message_id, channel_id)
-         })
+         phoenix_runtime::engine()
+            .is_none_or(|engine| crate::js::ui::check_action_visible(&engine, action.id, target))
       })
       .collect();
    if visible.is_empty() {
@@ -404,7 +671,7 @@ fn append_plugin_actions(
    }
 
    // Push a native separator first if the menu already has Discord's own items.
-   // SAFETY: `vec` is the live `Vec<MenuItem>` just returned by `orig_build`.
+   // SAFETY: `vec` is the live `Vec<MenuItem>` just returned by the builder.
    let has_existing = unsafe { (*vec).len > 0 };
    if has_existing {
       let mut sep = RawMenuItem::zeroed();
@@ -416,15 +683,14 @@ fn append_plugin_actions(
 
    for action in visible {
       let token = register_click(PendingClick {
-         action:  action.id,
-         message: message_id,
-         channel: channel_id,
+         action: action.id,
+         target,
       });
       let Some(rc_ptr) = gpui::alloc_rc_u64(token) else {
          continue;
       };
       let label_ss = SharedString::from_str(&action.label);
-      let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
+      let id_str = gpui::intern_str(&item_id(kind, action.id));
 
       // A native `MenuItem::Action` with our `Rc<dyn Fn>` click handler, then
       // Discord's `MenuItemProps`, id, optional icon and optional danger color
