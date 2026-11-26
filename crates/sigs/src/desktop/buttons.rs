@@ -8,6 +8,9 @@
 //! The builder is the one function loading the button's element id or label,
 //! and its wrapper is called once, from the row's render function, so that
 //! call hands a detour the finished row right after that button, shown or not.
+//!
+//! Their icons are Discord's own, from the bundle of `icons/*.svg` Mana draws
+//! its icons from, [`bundled_icons`].
 
 use phoenix_hook::{
    image::Image,
@@ -42,6 +45,80 @@ const STICKER_BUTTON: &[u8] = b"Open sticker picker";
 /// Wrappers move the row and the closure's captures into place and call the
 /// builder; anything larger is not one.
 const MAX_WRAPPER: usize = 0x80;
+/// An icon Phoenix has as `ic_mana_angle_brackets` too.
+const BUNDLED_ICON: &[u8] = b"icons/AngleBrackets.svg";
+const ICON_PREFIX: &[u8] = b"icons/";
+/// A bundle record: path pointer, path length and index.
+const RECORD: usize = 24;
+
+/// The paths of the icons Discord bundles, like `icons/ImageSpoiler.svg`.
+///
+/// Their bundle sorts records `{path ptr, path len, index}` like the one
+/// [`super::asset_load`] ends at; the one pointing at [`BUNDLED_ICON`] is
+/// among them, and the bundle runs as far as records hold icon paths.
+pub fn bundled_icons(image: &Image<'_>) -> Found<Vec<String>> {
+   let record = |slot: usize| {
+      let ptr = image.read_usize(slot)?;
+      let len = image.read_usize(slot + 8)?;
+      let index = image.read_usize(slot + 16)?;
+      let path = image
+         .read(ptr, len)
+         .filter(|_| (ICON_PREFIX.len() + 5..=200).contains(&len))?;
+      (path.starts_with(ICON_PREFIX)
+         && path.ends_with(b".svg")
+         && path
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte)))
+      .then(|| (String::from_utf8_lossy(path).into_owned(), index))
+   };
+   // The index numbers the icons' contents, counting up from 0 by one as new
+   // content shows up, so an icon sharing an earlier one's content repeats
+   // its index. That tells the bundle from other tables pointing at the paths.
+   let walk = |start: usize| {
+      let mut next = 0;
+      (start..)
+         .step_by(RECORD)
+         .map_while(|slot| {
+            let (path, index) = record(slot).filter(|&(_, index)| index <= next)?;
+            next = next.max(index + 1);
+            Some((slot, path))
+         })
+         .collect::<Vec<_>>()
+   };
+   let mut bundles = image
+      .find_bytes(BUNDLED_ICON)
+      .into_iter()
+      .flat_map(|string| image.pointers_to(string))
+      .filter(|&slot| image.read_usize(slot + 8) == Some(BUNDLED_ICON.len()))
+      .filter_map(|slot| {
+         let mut first = slot;
+         while let Some(previous) = first.checked_sub(RECORD)
+            && record(previous).is_some()
+         {
+            first = previous;
+         }
+         (first..=slot).step_by(RECORD).find_map(|start| {
+            let bundle = walk(start);
+            bundle
+               .last()
+               .is_some_and(|&(end, _)| end > slot)
+               .then_some((start, bundle))
+         })
+      })
+      .collect::<Vec<_>>();
+   bundles.sort_unstable_by_key(|&(start, _)| start);
+   bundles.dedup_by_key(|&mut (start, _)| start);
+   let mut icons = bundles
+      .into_iter()
+      .flat_map(|(_, bundle)| bundle.into_iter().map(|(_, path)| path))
+      .collect::<Vec<_>>();
+   icons.sort_unstable();
+   icons.dedup();
+   if icons.len() < 2 {
+      return Err(format!("{} bundled icons", icons.len()));
+   }
+   Ok(icons)
+}
 
 /// A row of buttons built through `when` wrappers, and the call after which
 /// plugin buttons join it.
