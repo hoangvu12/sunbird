@@ -4,8 +4,12 @@
 //! Both rows are `Div`s built through one `when` wrapper per button, found by
 //! [`desktop::header_toolbar`] and [`desktop::composer_buttons`]. The call of
 //! the member list button's wrapper and of the sticker button's wrapper are
-//! pointed at detours that add native Mana buttons to the row they return. A
-//! tinted button, a toggle that is on, draws as a primary button.
+//! pointed at detours that add the plugin buttons to the row they return.
+//!
+//! A button with an icon Discord can draw is that icon in the size and color
+//! of Discord's own toolbar and composer icons, in its tint when it has one,
+//! taking presses through [`rail::listen`]. Without one it is a Mana button
+//! with its label, a tinted one, a toggle that is on, drawing as primary.
 //!
 //! The header render keeps its `Option<ChannelId>` in its frame, which the
 //! header call's island stores for the detour; the composer's buttons get the
@@ -47,6 +51,7 @@ use crate::{
       RcFnVtbl,
    },
    members::MIN_SNOWFLAKE,
+   rail,
 };
 
 /// `row.when(cond, |row| row.child(button))`, `(sret, row, cond, &env)`.
@@ -65,9 +70,19 @@ pub struct Drawn {
    pub id:    u64,
    pub bar:   Bar,
    pub label: String,
-   /// A tint is set, which plugins use for a toggle that is on.
-   pub on:    bool,
+   /// An asset path from [`crate::icons::resolve`].
+   pub icon:  Option<&'static str>,
+   /// The icon's ARGB color, which plugins also set for a toggle that is on.
+   pub tint:  Option<u32>,
 }
+
+/// Discord's toolbar and composer icons: 24 px in a 32 px hit area.
+const ICON_PX: f32 = 24.0;
+const SLOT_PX: f32 = 32.0;
+/// Discord's dark theme interactive icon color.
+const ICON_COLOR: u32 = 0xFFB5_BAC1;
+const ALIGN_CENTER: u8 = 4;
+const JUSTIFY_CENTER: u8 = 4;
 
 static BUTTONS: RwLock<Vec<Drawn>> = RwLock::new(Vec::new());
 static ORIG_HEADER: OnceLock<WrapperFn> = OnceLock::new();
@@ -118,6 +133,9 @@ pub fn install(image: &Image<'static>) {
       return;
    }
    DIV_SIZE.store(div, Ordering::Release);
+   if let Err(err) = rail::install_press(image) {
+      log::warn!("desktop buttons: {err}, buttons draw their labels");
+   }
    match desktop::header_toolbar(image) {
       Ok(found) if found.row.div_size == div => install_header(image, &found),
       Ok(found) => {
@@ -266,7 +284,11 @@ fn append(bar: Bar, div: *mut c_void) {
    // out here and back below.
    unsafe { ptr::copy_nonoverlapping(div.cast::<u8>(), row.as_mut_ptr(), size) };
    for button in buttons {
-      let variant = if button.on {
+      if let Some(slot) = icon_slot(&button) {
+         row = gpui::push_div(row, slot);
+         continue;
+      }
+      let variant = if button.tint.is_some() {
          BtnVariant::Primary
       } else {
          BtnVariant::Secondary
@@ -287,6 +309,32 @@ fn append(bar: Bar, div: *mut c_void) {
    unsafe { ptr::copy_nonoverlapping(row.as_mut_ptr(), div.cast::<u8>(), size) };
 }
 
+/// The button's icon centered in a hit area taking presses, or nothing when
+/// it has no icon or presses cannot be taken.
+fn icon_slot(button: &Drawn) -> Option<RawDiv> {
+   let path = button.icon?;
+   if !rail::press_ready() {
+      return None;
+   }
+   let color = gpui::argb_to_hsla(button.tint.unwrap_or(ICON_COLOR));
+   let mut icon = gpui::svg_element(path, ICON_PX, color)?;
+   let mut slot = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut slot, |s| {
+      s.lengths(&s.at.size, gpui::gpui_px(SLOT_PX));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   if !gpui::push_any(&mut slot, &mut icon) || !rail::listen(&mut slot, button.id, pressed) {
+      return None;
+   }
+   Some(slot)
+}
+
+fn pressed(id: u64) {
+   let _ = presses().send(id);
+}
+
 /// Mana `Button::on_click`'s `Fn::call(&self, event, window, app)`.
 unsafe extern "C" fn button_press(
    self_ptr: *const u64,
@@ -298,8 +346,7 @@ unsafe extern "C" fn button_press(
       return;
    }
    // SAFETY: `self_ptr` points at the button id inside our `Rc<dyn Fn>`.
-   let id = unsafe { self_ptr.read() };
-   let _ = presses().send(id);
+   pressed(unsafe { self_ptr.read() });
 }
 
 /// Runs presses off Discord's UI thread, which must not wait on plugins.

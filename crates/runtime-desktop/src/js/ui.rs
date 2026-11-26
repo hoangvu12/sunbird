@@ -130,6 +130,7 @@ pub struct DesktopButton<'js> {
    pub plugin:   String,
    pub bar:      Bar,
    pub label:    String,
+   pub icon:     Option<&'static str>,
    pub tint:     Option<u32>,
    pub priority: i32,
    pub on_press: Function<'js>,
@@ -147,7 +148,8 @@ pub fn sync_buttons(buttons: &[DesktopButton<'_>]) {
                id:    button.id,
                bar:   button.bar,
                label: button.label.clone(),
-               on:    button.tint.is_some(),
+               icon:  button.icon,
+               tint:  button.tint,
             }
          })
          .collect(),
@@ -171,6 +173,10 @@ fn add_button<'js>(
    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
    let label = options.get::<_, String>("label")?;
+   let icon = options
+      .get::<_, Option<String>>("icon")?
+      .as_deref()
+      .and_then(icons::resolve);
    let tint = options.get::<_, Option<f64>>("tint")?.map(to_argb);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let on_press = options.get::<_, Function<'js>>("onPress")?;
@@ -185,6 +191,7 @@ fn add_button<'js>(
          plugin: plugin.to_owned(),
          bar,
          label,
+         icon,
          tint,
          priority,
          on_press,
@@ -208,6 +215,7 @@ fn add_button<'js>(
                return Ok(());
             };
             let label = patch.get::<_, Option<String>>("label")?;
+            let icon = patch.get::<_, Option<String>>("icon")?;
             let tint = match patch.get::<_, Value<'js>>("tint")? {
                value if value.is_null() => Some(None),
                value => value.as_number().map(|color| Some(to_argb(color))),
@@ -217,6 +225,9 @@ fn add_button<'js>(
                if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                   if let Some(label) = label {
                      entry.label = label;
+                  }
+                  if let Some(icon) = &icon {
+                     entry.icon = icons::resolve(icon);
                   }
                   if let Some(tint) = tint {
                      entry.tint = tint;
@@ -638,7 +649,8 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    let Ok(db) = store::database(&state.files_dir()) else {
       return (None, None);
    };
-   // Phoenix keys messages `<channel>:<message>`, each zero-padded to 20 digits.
+   // Phoenix keys messages `<channel>:<message>`, each zero-padded to 20
+   // digits.
    let rows = if channel_id != 0 {
       store::query(&db, "SELECT v FROM messages WHERE k = ?", &[format!(
          "{channel_id:020}:{message_id:020}"

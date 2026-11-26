@@ -4,10 +4,15 @@
 //! and fills the shape with the element's text color. Plugins hand the runtime
 //! SVG source, which [`register`] files under a `sunbird/icons/` path, and the
 //! hooked loader answers those paths with the source, in a `Vec` from Discord's
-//! own allocator, which Discord frees when it is done.
+//! own allocator, which Discord frees when it is done. [`resolve`] also maps
+//! Phoenix's `res://ic_mana_*` drawables to Discord's own bundled
+//! `icons/<PascalCase>.svg`.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    sync::{
       LazyLock,
       OnceLock,
@@ -42,6 +47,10 @@ static ORIG_LOAD: OnceLock<AssetLoadFn> = OnceLock::new();
 type Icons = HashMap<&'static str, Box<[u8]>>;
 
 static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+/// The `icons/*.svg` paths Discord bundles.
+static BUNDLED: OnceLock<HashSet<Box<str>>> = OnceLock::new();
+const BUNDLED_PREFIX: &str = "icons/";
+const MANA_PREFIX: &str = "res://ic_mana_";
 
 /// Whether plugin icons can be loaded and drawn.
 pub fn ready() -> bool {
@@ -67,6 +76,41 @@ pub fn register(svg: &str) -> Option<&'static str> {
    Some(path)
 }
 
+/// `icon` as a drawable asset path: SVG markup through [`register`], or a
+/// `res://ic_mana_*` name Discord bundles as `icons/<PascalCase>.svg`.
+pub fn resolve(icon: &str) -> Option<&'static str> {
+   if icon.contains("<svg") {
+      return register(icon);
+   }
+   if !gpui::svg_ready() {
+      return None;
+   }
+   let path = bundled_path(icon)?;
+   BUNDLED
+      .get()?
+      .contains(path.as_str())
+      .then(|| gpui::intern_str(&path))
+}
+
+/// `res://ic_mana_image_spoiler` as `icons/ImageSpoiler.svg`.
+fn bundled_path(icon: &str) -> Option<String> {
+   let name = icon.strip_prefix(MANA_PREFIX)?;
+   if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+      return None;
+   }
+   let pascal = name
+      .split('_')
+      .filter(|word| !word.is_empty())
+      .map(|word| {
+         let mut chars = word.chars();
+         chars.next().map_or_else(String::new, |first| {
+            first.to_ascii_uppercase().to_string() + chars.as_str()
+         })
+      })
+      .collect::<String>();
+   Some(format!("{BUNDLED_PREFIX}{pascal}.svg"))
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
@@ -78,6 +122,12 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 pub fn install(image: &Image<'static>) {
    if !gpui::svg_ready() {
       return;
+   }
+   match desktop::bundled_icons(image) {
+      Ok(paths) => {
+         let _ = BUNDLED.set(paths.into_iter().map(String::into_boxed_str).collect());
+      },
+      Err(err) => log::warn!("desktop icons: {err}, res:// icons draw as labels"),
    }
    let load = match desktop::asset_load(image) {
       Ok(load) => load,
@@ -142,4 +192,24 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       ptr,
       len: svg.len(),
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::bundled_path;
+
+   #[test]
+   fn mana_names_map_to_bundled_icons() {
+      assert_eq!(
+         bundled_path("res://ic_mana_image_spoiler").as_deref(),
+         Some("icons/ImageSpoiler.svg")
+      );
+      assert_eq!(
+         bundled_path("res://ic_mana_angle_brackets").as_deref(),
+         Some("icons/AngleBrackets.svg")
+      );
+      assert_eq!(bundled_path("res://ic_mana_").as_deref(), None);
+      assert_eq!(bundled_path("res://ic_mana_../x").as_deref(), None);
+      assert_eq!(bundled_path("res://other").as_deref(), None);
+   }
 }
