@@ -1543,6 +1543,8 @@ pub fn message_row(image: &Image<'_>) -> Found<MessageRow> {
 /// `build_message_body`, and where its message and row colors sit.
 pub struct MessageBody {
    pub func:              usize,
+   /// Its entry, which the hook displaces.
+   pub prologue:          Prologue,
    pub msg_id_offset:     usize,
    pub row_colors_offset: usize,
 }
@@ -1560,12 +1562,18 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
    let mut found = lea_refs(image, anchor)
       .into_iter()
       .filter_map(|lea| Some(image.function_bounds(lea)?.0))
-      .filter(|&func| prologues(image).row.at(image, func))
       .filter(|&func| callers(image, func).contains(&render_row))
       .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
    let func = one("message body builder", &found)?;
+   // Win64 builds since November 2026 keep its frame under a page, so it no
+   // longer probes the stack with `__chkstk`.
+   let pro = prologues(image);
+   let prologue = [pro.row, pro.frame]
+      .into_iter()
+      .find(|prologue| prologue.at(image, func))
+      .ok_or("message body builder prologue changed")?;
    let head = image
       .read(func, 0x120)
       .ok_or("message body builder is unmapped")?;
@@ -1593,6 +1601,7 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
       .ok_or("message body row colors not found")?;
    Ok(MessageBody {
       func,
+      prologue,
       msg_id_offset,
       row_colors_offset,
    })
@@ -1674,6 +1683,23 @@ fn slot_of(operand: &str, base: &str) -> Option<usize> {
       || disp.parse().ok(),
       |hex| usize::from_str_radix(hex, 16).ok(),
    )
+}
+
+/// [`slot_of`], also taking slots below the base, like `[rbp-50h]`.
+fn signed_slot(operand: &str, base: &str) -> Option<isize> {
+   if let Some(slot) = slot_of(operand, base) {
+      return isize::try_from(slot).ok();
+   }
+   let below = operand
+      .strip_prefix('[')?
+      .strip_suffix(']')?
+      .strip_prefix(base)?
+      .strip_prefix('-')?;
+   let disp = below.strip_suffix('h').map_or_else(
+      || below.parse().ok(),
+      |hex| isize::from_str_radix(hex, 16).ok(),
+   )?;
+   Some(-disp)
 }
 
 /// The callee of the call `line` decodes: `call rel32`, or through a pointer
@@ -2223,10 +2249,19 @@ fn header_builder(image: &Image<'_>, func: usize, anchor: usize) -> Found<(usize
       .iter()
       .position(|line| line.target == Some(anchor))
       .ok_or("header app tag load not decoded")?;
-   let slot = lines[template.saturating_sub(8)..template]
-      .iter()
+   // The format argument is the slot's address, stored with `mov [args],reg`.
+   // Builders formatting the id twice keep the address in a callee-saved
+   // register from the first `lea reg,[frame+slot]`.
+   let slot = (template.saturating_sub(8)..template)
       .rev()
-      .find_map(|line| slot_of(line.text.strip_prefix("lea rax,")?, &base))
+      .find_map(|at| {
+         let (dest, reg) = lines[at].text.strip_prefix("mov ")?.split_once(',')?;
+         if !dest.starts_with('[') || reg.starts_with('[') {
+            return None;
+         }
+         let set = (0..at).rev().find(|&j| written(&lines[j]) == Some(reg))?;
+         slot_of(lines[set].text.strip_prefix(&format!("lea {reg},"))?, &base)
+      })
       .ok_or("header message id slot not found")?;
    let mut adds = Vec::new();
    for at in 1..lines.len() {
@@ -2262,9 +2297,47 @@ fn header_builder(image: &Image<'_>, func: usize, anchor: usize) -> Found<(usize
    Ok((slot, adds))
 }
 
-fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
+/// `(push_svg, color)` where `func` draws a node SVG leaf: `lea out,
+/// [frame+leaf]; ...; call svg_new`, then `mov dword ptr [frame+color],1` and
+/// the call pushing the leaf.
+fn leaf_push(image: &Image<'_>, func: usize, svg_new: usize) -> Option<(usize, usize)> {
    let abi = Abi::of(image);
    let base = Frame::of(abi).base();
+   let leaf_arg = format!("lea {},", reg_name(abi.arg(0)));
+   let lines = phoenix_hook::x86::disasm(
+      function_code(image, func, "message body").ok()?,
+      func,
+      usize::MAX,
+   );
+   lines
+      .iter()
+      .enumerate()
+      .filter(|(_, line)| callee(image, line) == Some(svg_new))
+      .find_map(|(at, _)| {
+         let leaf = lines[at.saturating_sub(8)..at]
+            .iter()
+            .rev()
+            .find_map(|line| signed_slot(line.text.strip_prefix(&leaf_arg)?, &base))?;
+         let after = &lines[at + 1..(at + 24).min(lines.len())];
+         let push = after.iter().find(|line| line.text.starts_with("call "))?;
+         let tag = after
+            .iter()
+            .take_while(|line| line.addr < push.addr)
+            .find_map(|line| {
+               signed_slot(
+                  line
+                     .text
+                     .strip_prefix("mov dword ptr ")?
+                     .strip_suffix(",1")?,
+                  &base,
+               )
+            })?;
+         Some((callee(image, push)?, usize::try_from(tag - leaf).ok()?))
+      })
+}
+
+fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
+   let abi = Abi::of(image);
    let mut svg_news = image
       .find_bytes(NODE_SVG)
       .into_iter()
@@ -2297,38 +2370,17 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
    svg_news.dedup();
    let svg_new = one("node svg_new", &svg_news)?;
 
-   // In the body: `lea out,[frame+leaf]; ...; call svg_new`, then
-   // `mov dword ptr [frame+color],1` and the call pushing the leaf.
-   let leaf_arg = format!("lea {},", reg_name(abi.arg(0)));
-   let lines = phoenix_hook::x86::disasm(
-      function_code(image, body, "message body")?,
-      body,
-      usize::MAX,
-   );
-   let (push_svg, svg_color) = lines
-      .iter()
-      .enumerate()
-      .filter(|(_, line)| callee(image, line) == Some(svg_new))
-      .find_map(|(at, _)| {
-         let leaf = lines[at.saturating_sub(8)..at]
-            .iter()
-            .rev()
-            .find_map(|line| slot_of(line.text.strip_prefix(&leaf_arg)?, &base))?;
-         let after = &lines[at + 1..(at + 24).min(lines.len())];
-         let push = after.iter().find(|line| line.text.starts_with("call "))?;
-         let tag = after
-            .iter()
-            .take_while(|line| line.addr < push.addr)
-            .find_map(|line| {
-               slot_of(
-                  line
-                     .text
-                     .strip_prefix("mov dword ptr ")?
-                     .strip_suffix(",1")?,
-                  &base,
-               )
-            })?;
-         Some((callee(image, push)?, tag.checked_sub(leaf)?))
+   // Builds since November 2026 move the avatar fallback into a helper only
+   // the body calls.
+   let (start, end) = image
+      .function_bounds(body)
+      .ok_or("message body has no unwind entry")?;
+   let (push_svg, svg_color) = leaf_push(image, body, svg_new)
+      .or_else(|| {
+         callees(image, start, end)
+            .into_iter()
+            .filter(|&func| callers(image, func) == HashSet::from([body]))
+            .find_map(|func| leaf_push(image, func, svg_new))
       })
       .ok_or("node SVG leaf push not found in the message body")?;
    if !(4..0x30).contains(&svg_color) {
