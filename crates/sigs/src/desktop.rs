@@ -1080,6 +1080,9 @@ pub struct StyleOffsets {
    pub line_height:     usize,
    pub font_family:     usize,
    pub text_color:      usize,
+   /// `Option<FontWeight>`, an `f32` behind a `u32` tag, where `Debug` names
+   /// it.
+   pub font_weight:     Option<usize>,
    pub white_space:     usize,
    pub flex_shrink:     usize,
    pub background:      usize,
@@ -1227,6 +1230,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
       line_height: get("text.line_height")?,
       font_family: get("text.font_family")?,
       text_color: get("text.color")?,
+      font_weight: fields.get("text.font_weight").copied(),
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
       background: get("background")?,
@@ -1257,6 +1261,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
       (style.line_height, 8),
       (style.font_family, 24),
       (style.text_color, 20),
+      (style.font_weight.unwrap_or_default(), 8),
       (style.white_space, 1),
       (style.flex_shrink, 8),
       (style.background, 0x48),
@@ -1786,8 +1791,12 @@ fn returned_into(
 
 /// The member list's row renderer, and where its name joins the row.
 pub struct MemberRow {
-   pub func: usize,
-   pub name: MemberName,
+   pub func:  usize,
+   pub name:  MemberName,
+   /// Where the row keeps its guild's `Option<GuildId>` (tag, then id), from
+   /// the user id slot the name's environment points at. `None` where it
+   /// does not decode.
+   pub guild: Option<isize>,
 }
 
 /// The calls adding a member's name to its row, one per branch.
@@ -1937,10 +1946,92 @@ pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
       .find_map(|line| line.text.strip_prefix(&id_load))
       .filter(|slot| slot_of(slot, &base).is_some())
       .ok_or("member row id slot not found")?;
+   let guild = slot_of(slot, &base)
+      .and_then(|id| member_guild(image, &lines, id)?.checked_sub(isize::try_from(id).ok()?));
    Ok(MemberRow {
       func,
       name: member_name(image, &lines, slot).ok_or("member name row not decoded")?,
+      guild,
    })
+}
+
+/// The row's `Option<GuildId>` slot. The row copies it from the head of its
+/// props (`mov rax,[props]; mov rdx,[props+8]`, then into `[frame+guild]` and
+/// `[frame+guild+8]`), and when it is set hands the id with the member's user
+/// id to the guild member lookup: `cmp dword ptr [frame+guild],1`, `mov
+/// reg,[frame+guild+8]`, then `mov arg2,reg` and `mov arg3,[frame+id]` before
+/// a call.
+fn member_guild(image: &Image<'_>, lines: &[phoenix_hook::x86::Line], id: usize) -> Option<isize> {
+   let abi = Abi::of(image);
+   let base = Frame::of(abi).base();
+   let props = reg_name(abi.arg(3));
+   let loaded = |line: &phoenix_hook::x86::Line, from: &str| {
+      let (to, operand) = line.text.strip_prefix("mov ")?.split_once(',')?;
+      (operand == from).then(|| to.to_owned())
+   };
+   let head = &lines[..lines.len().min(48)];
+   let tag_reg = head
+      .iter()
+      .find_map(|line| loaded(line, &format!("[{props}]")))?;
+   let id_reg = head
+      .iter()
+      .find_map(|line| loaded(line, &format!("[{props}+8]")))?;
+   let stored = |reg: &str| {
+      head.iter().find_map(|line| {
+         let operand = line
+            .text
+            .strip_prefix("mov ")?
+            .strip_suffix(&format!(",{reg}"))?;
+         slot_of(operand, &base)
+      })
+   };
+   let guild = stored(&tag_reg)?;
+   if stored(&id_reg)? != guild + 8 {
+      return None;
+   }
+   let operand = |slot: usize| {
+      lines.iter().find_map(|line| {
+         let operand = line.text.split_once(' ')?.1.split_once(',')?.0;
+         (slot_of(operand, &base) == Some(slot)).then(|| operand.to_owned())
+      })
+   };
+   let (tag_at, value_at, id_at) = (operand(guild)?, operand(guild + 8)?, operand(id)?);
+   // Copied once, at the head, so the slot holds it wherever the row is.
+   if lines
+      .iter()
+      .filter(|line| written(line) == Some(tag_at.as_str()))
+      .count()
+      != 1
+   {
+      return None;
+   }
+   let value_arg = format!("mov {},", reg_name(abi.arg(2)));
+   let id_arg = format!("mov {},{id_at}", reg_name(abi.arg(3)));
+   let tested = format!("cmp dword ptr {tag_at},1");
+   let handed = lines.iter().enumerate().any(|(at, line)| {
+      if line.text != tested {
+         return false;
+      }
+      let Some((value_line, reg)) = lines
+         .iter()
+         .enumerate()
+         .skip(at + 1)
+         .take(3)
+         .find_map(|(at, line)| Some((at, loaded(line, &value_at)?)))
+      else {
+         return false;
+      };
+      (value_line + 1..lines.len().min(value_line + 120))
+         .filter(|&at| lines[at].text.starts_with("call "))
+         .any(|call| {
+            let args = &lines[call.saturating_sub(8)..call];
+            args.iter().any(|line| line.text == id_arg)
+               && args
+                  .iter()
+                  .any(|line| line.text.strip_prefix(&value_arg) == Some(reg.as_str()))
+         })
+   });
+   handed.then(|| isize::try_from(guild).ok()).flatten()
 }
 
 /// The DM list's row renderer, and where its recipient's name joins the row.
@@ -2411,6 +2502,210 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
       push:  push_svg,
       color: svg_color,
       size:  leaf_size,
+   })
+}
+
+/// Discord's node text: a fresh node styled like a GPUI `Div`, holding a
+/// `SharedString` child, which header decorations add after the name.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeText {
+   /// `node_new() -> Rc<Node>`.
+   pub new:   usize,
+   /// `node_style(&mut Rc<Node>) -> &mut StyleRefinement`, unsharing the node
+   /// and its style first.
+   pub style: usize,
+   /// `push_text(node, &SharedString) -> node`, moving the text into a child.
+   pub push:  usize,
+}
+
+/// Follows `jmp` thunks to the function they land in.
+fn through_thunks(image: &Image<'_>, mut func: usize) -> usize {
+   for _ in 0..4 {
+      match image
+         .read(func, 6)
+         .and_then(|code| jump_target(image, code, func))
+      {
+         Some(next) if image.is_code(next) => func = next,
+         _ => break,
+      }
+   }
+   func
+}
+
+/// `(push, closure)` of `child_node`: it wraps the handle as child tag 0 and
+/// hands it to the generic push with `lea arg2,[closure]`.
+fn child_push(image: &Image<'_>, child_node: usize) -> Option<(usize, usize)> {
+   let closure_arg = format!("lea {},", reg_name(Abi::of(image).arg(2)));
+   let lines = phoenix_hook::x86::disasm(image.read(child_node, 0x40)?, child_node, 12);
+   let closure = lines
+      .iter()
+      .find(|line| line.text.starts_with(&closure_arg))?
+      .target?;
+   let push = lines.iter().find_map(|line| callee(image, line))?;
+   Some((push, closure))
+}
+
+/// The other wrapper of the same push storing child tag 1, a 24-byte
+/// `SharedString` read from its second argument.
+fn text_push(image: &Image<'_>, push: usize, closure: usize, child_node: usize) -> Found<usize> {
+   let abi = Abi::of(image);
+   let closure_arg = format!("lea {},", reg_name(abi.arg(2)));
+   let reads_string = format!("mov rax,[{}+10h]", reg_name(abi.arg(1)));
+   let mut found = callers(image, push)
+      .into_iter()
+      .filter(|&func| func != child_node)
+      .filter(|&func| {
+         let Some(code) = image
+            .function_bounds(func)
+            .filter(|&(start, end)| start == func && end - start <= 0x80)
+            .and_then(|(start, end)| image.read(start, end - start))
+         else {
+            return false;
+         };
+         let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
+         let calls = lines
+            .iter()
+            .filter(|line| line.text.starts_with("call "))
+            .collect::<Vec<_>>();
+         calls.len() == 1
+            && callee(image, calls[0]) == Some(push)
+            && lines
+               .iter()
+               .any(|line| line.text.starts_with(&closure_arg) && line.target == Some(closure))
+            && lines.iter().any(|line| line.text == reads_string)
+            && lines.iter().any(|line| {
+               line
+                  .text
+                  .strip_prefix("mov dword ptr [")
+                  .is_some_and(|rest| rest.ends_with("],1"))
+            })
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   one("node push_text", &found)
+}
+
+/// The accessor a header builder's font size setter writes through: `call
+/// style` and then `[rax+font_size]`.
+fn node_style(image: &Image<'_>, builders: &[usize], font_size: usize) -> Found<usize> {
+   let writes_size = |line: &phoenix_hook::x86::Line| {
+      ["and dword ptr [rax+", "mov dword ptr [rax+"]
+         .iter()
+         .filter_map(|prefix| line.text.strip_prefix(prefix))
+         .filter_map(|rest| hex_disp(rest.split_once(']')?.0))
+         .any(|at| at == font_size)
+   };
+   let mut found = builders
+      .iter()
+      .filter_map(|&func| function_code(image, func, "").ok().map(|code| (func, code)))
+      .flat_map(|(func, code)| phoenix_hook::x86::disasm(code, func, usize::MAX))
+      .filter_map(|line| callee(image, &line))
+      .collect::<HashSet<_>>()
+      .into_iter()
+      .filter_map(|setter| {
+         let head = phoenix_hook::x86::disasm(image.read(setter, 0x40)?, setter, 14);
+         let at = head
+            .iter()
+            .position(|line| line.text.starts_with("call "))?;
+         head
+            .get(at + 1..at + 3)?
+            .iter()
+            .any(writes_size)
+            .then(|| callee(image, &head[at]))
+            .flatten()
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   one("node style", &found)
+}
+
+/// The function `push_text`'s callers build a fresh node with: a call taking
+/// no arguments whose result is the node handed to `push_text`.
+fn node_new(image: &Image<'_>, push_text: usize, builders: &[usize]) -> Found<usize> {
+   let node_arg = reg_name(Abi::of(image).arg(0));
+   let from_rax = format!("mov {node_arg},rax");
+   let mut callers = callers(image, push_text).into_iter().collect::<Vec<_>>();
+   callers.sort_unstable();
+   let mut found = HashSet::new();
+   for func in callers.into_iter().take(48) {
+      let Ok(code) = function_code(image, func, "") else {
+         continue;
+      };
+      let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
+      let calls = lines
+         .iter()
+         .enumerate()
+         .filter(|(_, line)| line.text.starts_with("call "))
+         .map(|(at, _)| at)
+         .collect::<Vec<_>>();
+      for pair in calls.windows(3) {
+         let [before, made, pushed] = *pair else {
+            continue;
+         };
+         if callee(image, &lines[pushed]) != Some(push_text) {
+            continue;
+         }
+         let between = &lines[made + 1..pushed];
+         let Some(handed) = between
+            .iter()
+            .rposition(|line| written(line) == Some(node_arg.as_str()))
+         else {
+            continue;
+         };
+         let kept = between[handed].text == from_rax
+            && !between[..handed]
+               .iter()
+               .any(|line| written(line) == Some("rax"));
+         let no_args = !lines[before + 1..made]
+            .iter()
+            .any(|line| written(line) == Some(node_arg.as_str()));
+         if kept
+            && no_args
+            && let Some(target) = callee(image, &lines[made])
+         {
+            found.insert(through_thunks(image, target));
+         }
+      }
+   }
+   // The header builders make their rows with it too.
+   let built = builders
+      .iter()
+      .filter_map(|&func| function_code(image, func, "").ok().map(|code| (func, code)))
+      .flat_map(|(func, code)| phoenix_hook::x86::disasm(code, func, usize::MAX))
+      .filter_map(|line| callee(image, &line))
+      .map(|target| through_thunks(image, target))
+      .collect::<HashSet<_>>();
+   let mut found = found
+      .into_iter()
+      .filter(|func| built.contains(func))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   one("node_new", &found)
+}
+
+/// Locates [`NodeText`] from [`message_header`]'s `child_node` and builders,
+/// and the `StyleRefinement` layout.
+pub fn node_text(
+   image: &Image<'_>,
+   header: &MessageHeader,
+   style: &StyleOffsets,
+) -> Found<NodeText> {
+   let mut builders = header
+      .sites
+      .iter()
+      .filter_map(|site| Some(image.function_bounds(site.site)?.0))
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let (push, closure) =
+      child_push(image, header.child_node).ok_or("child_node's push not decoded")?;
+   let push = text_push(image, push, closure, header.child_node)?;
+   Ok(NodeText {
+      new: node_new(image, push, &builders)?,
+      style: node_style(image, &builders, style.font_size)?,
+      push,
    })
 }
 
