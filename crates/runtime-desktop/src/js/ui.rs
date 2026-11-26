@@ -57,6 +57,8 @@ use crate::{
    context_menu::{
       self,
       ActionMeta,
+      MenuKind,
+      MenuTarget,
    },
    emoji,
    icons,
@@ -92,6 +94,7 @@ pub struct DesktopMember<'js> {
 pub struct DesktopAction<'js> {
    pub id:       u64,
    pub plugin:   String,
+   pub kind:     MenuKind,
    pub label:    String,
    pub icon:     Option<String>,
    pub danger:   bool,
@@ -114,6 +117,7 @@ impl DesktopAction<'_> {
    pub fn meta(&self) -> ActionMeta {
       ActionMeta {
          id:          self.id,
+         kind:        self.kind,
          label:       self.label.clone(),
          icon:        self.icon.clone(),
          danger:      self.danger,
@@ -712,13 +716,57 @@ fn build_message_context<'js>(
    Ok(arg)
 }
 
-/// Evaluates an `addMessageAction`'s synchronous `visible(ctx)` predicate.
-pub fn check_action_visible(
-   engine: &Engine,
-   action_id: u64,
-   message_id: u64,
-   channel_id: u64,
-) -> bool {
+/// The snowflake `id` as a string, or `null` when absent.
+fn id_value<'js>(ctx: &Ctx<'js>, id: Option<u64>) -> rquickjs::Result<Value<'js>> {
+   id.map_or_else(
+      || Ok(Value::new_null(ctx.clone())),
+      |id| {
+         rquickjs::String::from_str(ctx.clone(), &id.to_string()).map(rquickjs::String::into_value)
+      },
+   )
+}
+
+/// The `ctx` a menu item's `visible` and `onPress` get for `target`.
+fn build_menu_context<'js>(ctx: &Ctx<'js>, target: MenuTarget) -> rquickjs::Result<Object<'js>> {
+   let arg = match target {
+      MenuTarget::Message { message, channel } => {
+         return build_message_context(ctx, message, channel, true);
+      },
+      MenuTarget::User { user, guild } => {
+         let arg = Object::new(ctx.clone())?;
+         arg.set("userId", id_value(ctx, Some(user))?)?;
+         arg.set("guildId", id_value(ctx, guild)?)?;
+         arg
+      },
+      MenuTarget::Guild { guild } => {
+         let arg = Object::new(ctx.clone())?;
+         arg.set("guildId", id_value(ctx, Some(guild))?)?;
+         arg
+      },
+      MenuTarget::Channel { channel } => {
+         let arg = Object::new(ctx.clone())?;
+         arg.set("channelId", id_value(ctx, Some(channel))?)?;
+         arg
+      },
+      MenuTarget::Role { role } => {
+         let arg = Object::new(ctx.clone())?;
+         arg.set("roleId", id_value(ctx, Some(role))?)?;
+         arg
+      },
+   };
+   Ok(arg)
+}
+
+/// The API a menu item came from, for its errors.
+const fn action_api(kind: MenuKind) -> &'static str {
+   match kind {
+      MenuKind::Message => "addMessageAction",
+      _ => "addContextMenuItem",
+   }
+}
+
+/// Evaluates a menu item's synchronous `visible(ctx)` predicate.
+pub fn check_action_visible(engine: &Engine, action_id: u64, target: MenuTarget) -> bool {
    engine.with(|ctx| {
       let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
          let list = registry.actions.borrow();
@@ -727,22 +775,22 @@ pub fn check_action_visible(
       }) else {
          return true;
       };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
+      let Ok(arg) = build_menu_context(&ctx, target) else {
          return true;
       };
       match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
          Ok(val) if val.is_promise() => true,
          Ok(val) => val.as_bool().unwrap_or(true),
          Err(err) => {
-            log::error!("[{plugin}] addMessageAction visible: {err}");
+            log::error!("[{plugin}] {} visible: {err}", action_api(target.kind()));
             false
          },
       }
    })
 }
 
-/// Invokes a registered `addMessageAction`'s `onPress(ctx)` callback.
-pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, channel_id: u64) {
+/// Invokes a registered menu item's `onPress(ctx)` callback.
+pub fn invoke_menu_action(engine: &Engine, action_id: u64, target: MenuTarget) {
    engine.with(|ctx| {
       let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
          let list = registry.actions.borrow();
@@ -751,18 +799,91 @@ pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, c
       }) else {
          return;
       };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
+      let Ok(arg) = build_menu_context(&ctx, target) else {
          return;
       };
       if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] addMessageAction onPress: {err}");
+         log::error!("[{plugin}] {} onPress: {err}", action_api(target.kind()));
       }
    });
 }
 
-fn add_message_action<'js>(
+/// `phoenix.ui.menus`: one frozen handle per context menu hooked on this
+/// build, shared by every plugin so handles compare by identity.
+fn menu_handles<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Option<Object<'js>>> {
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return Ok(None);
+   };
+   if let Some((menus, _)) = registry.menus.borrow().as_ref() {
+      return Ok(Some(menus.clone()));
+   }
+   let freeze = ctx
+      .globals()
+      .get::<_, Object<'js>>("Object")?
+      .get::<_, Function<'js>>("freeze")?;
+   let menus = Object::new(ctx.clone())?;
+   let mut handles = Vec::new();
+   for kind in context_menu::available() {
+      let handle = Object::new(ctx.clone())?;
+      let label = format!("menus.{}", kind.key());
+      handle.set(
+         "toString",
+         Function::new(ctx.clone(), move || label.clone())?,
+      )?;
+      let handle = freeze.call::<_, Object<'js>>((handle,))?;
+      menus.set(kind.key(), handle.clone())?;
+      handles.push((kind, handle));
+   }
+   let menus = freeze.call::<_, Object<'js>>((menus,))?;
+   *registry.menus.borrow_mut() = Some((menus.clone(), handles));
+   Ok(Some(menus))
+}
+
+/// The menu a `phoenix.ui.menus` handle stands for.
+fn menu_of<'js>(ctx: &Ctx<'js>, handle: &Value<'js>) -> rquickjs::Result<MenuKind> {
+   ctx.userdata::<Desktop<'js>>()
+      .and_then(|registry| {
+         registry
+            .menus
+            .borrow()
+            .as_ref()?
+            .1
+            .iter()
+            .find(|(_, known)| known.as_value() == handle)
+            .map(|(kind, _)| *kind)
+      })
+      .ok_or_else(|| Exception::throw_type(ctx, "expected a menu from phoenix.ui.menus"))
+}
+
+/// `phoenix.ui.menus` and `addContextMenuItem`.
+fn add_context_menus<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+   let Some(menus) = menu_handles(ctx)? else {
+      return Ok(());
+   };
+   ui.set("menus", menus)?;
+   let owner = plugin.to_owned();
+   ui.set(
+      "addContextMenuItem",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_context_menu_item(&ctx, &owner, &options)
+      })?,
+   )
+}
+
+fn add_context_menu_item<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let handle = options.get::<_, Value<'js>>("menu")?;
+   let kind = menu_of(ctx, &handle)?;
+   add_menu_action(ctx, plugin, kind, options)
+}
+
+fn add_menu_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   kind: MenuKind,
    options: &Object<'js>,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -783,6 +904,7 @@ fn add_message_action<'js>(
       list.push(DesktopAction {
          id,
          plugin: plugin.to_owned(),
+         kind,
          label,
          icon,
          danger,
@@ -1158,11 +1280,13 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    ui.set(
       "addMessageAction",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
-         add_message_action(&ctx, &action_owner, &options)
+         add_menu_action(&ctx, &action_owner, MenuKind::Message, &options)
       })?,
    )?;
 
    set_server_rail_button(ctx, plugin, &ui)?;
+   add_context_menus(ctx, plugin, &ui)?;
+
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",

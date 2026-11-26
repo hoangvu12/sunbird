@@ -1363,6 +1363,22 @@ declare namespace Phoenix {
     onPress?(): void;
   }
 
+  /// What each native context menu was opened on. Ids are snowflake strings.
+  interface MenuContexts {
+    message: MessageContext;
+    /// A user anywhere: chat, member list, DMs, voice. `guildId` is the server it was opened in.
+    user: { userId: string; guildId: string | null };
+    /// A server icon in the server list.
+    guild: { guildId: string };
+    /// A channel or category in the channel list.
+    channel: { channelId: string };
+    /// A role pill on a profile.
+    role: { roleId: string };
+  }
+
+  /// One handle per native context menu hooked on this build.
+  type Menus = { readonly [M in keyof MenuContexts]?: Sig<MenuContexts[M]> };
+
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
@@ -1403,6 +1419,22 @@ declare namespace Phoenix {
       priority?: number;
       visible?(ctx: MessageContext): boolean | Promise<boolean>;
       onPress(ctx: MessageContext): void;
+    }): Remover;
+    /// The native context menus `addContextMenuItem` can join on this build, read from the
+    /// running binary. Desktop only, and any menu can be missing from a given build.
+    menus?: Menus;
+    /// An item at the end of a native right-click menu, after a separator. `visible` runs each
+    /// time the menu is built and must answer synchronously, since a promise counts as `true`.
+    /// The menu closes on press. Desktop only; `menus.message` takes the same items as
+    /// `addMessageAction`.
+    addContextMenuItem?<C>(options: {
+      menu: Sig<C>;
+      label: string;
+      icon?: Icon;
+      danger?: boolean;
+      priority?: number;
+      visible?(ctx: C): boolean;
+      onPress(ctx: C): void;
     }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {

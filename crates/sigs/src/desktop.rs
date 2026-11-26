@@ -2672,6 +2672,15 @@ pub fn staff(image: &Image<'_>) -> Found<StaffField> {
    }
 }
 
+mod menus;
+pub use menus::{
+   MenuBuilder,
+   channel_context_menu,
+   guild_context_menu,
+   role_context_menu,
+   user_context_menu,
+};
+
 /// `MessageContextMenu` builder and native `MenuItem` helpers for injecting
 /// `phoenix.ui.addMessageAction` entries into right-click and `...` menus.
 pub struct MessageContextMenu {

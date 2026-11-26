@@ -13,11 +13,15 @@ use rquickjs::{
    Ctx,
    Function,
    JsLifetime,
+   Object,
 };
 
 use crate::{
    accessories,
-   context_menu,
+   context_menu::{
+      self,
+      MenuKind,
+   },
    emoji,
    js::ui::{
       DesktopAccessory,
@@ -40,8 +44,14 @@ pub struct Desktop<'js> {
    pub members:       RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageHeaderDecoration` callbacks.
    pub headers:       RefCell<Vec<DesktopMember<'js>>>,
-   /// `phoenix.ui.addMessageAction` callbacks.
+   /// `phoenix.ui.addMessageAction` and `addContextMenuItem` callbacks.
    pub actions:       RefCell<Vec<DesktopAction<'js>>>,
+   /// `phoenix.ui.menus` and its handles, made when the first plugin loads.
+   #[expect(
+      clippy::type_complexity,
+      reason = "the object and the handles it holds"
+   )]
+   pub menus:         RefCell<Option<(Object<'js>, Vec<(MenuKind, Object<'js>)>)>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:  RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
