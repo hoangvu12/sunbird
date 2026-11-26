@@ -79,13 +79,33 @@ pub struct RenderedAccessory {
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
    pub icons:    Vec<(&'static str, Option<u32>)>,
+   /// Styled text drawn as it is wherever text can be styled (header
+   /// decorations), joined into `text` elsewhere.
+   pub spans:    Vec<Span>,
+}
+
+/// A piece of styled text, as mobile's `spans` prop takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+   pub text:   String,
+   /// 32-bit ARGB.
+   pub color:  Option<u32>,
+   /// CSS font weight, 100 to 900.
+   pub weight: Option<u16>,
 }
 
 impl RenderedAccessory {
    pub fn piece(&self) -> gpui::Piece {
+      let joined = || self.spans.iter().map(|span| span.text.as_str()).collect();
       gpui::Piece {
-         text:  self.text.clone(),
-         color: self.color,
+         text:  if self.text.is_empty() {
+            joined()
+         } else {
+            self.text.clone()
+         },
+         color: self
+            .color
+            .or_else(|| self.spans.iter().find_map(|span| span.color)),
          icons: self.icons.clone(),
       }
    }

@@ -14,6 +14,7 @@ use std::{
       OnceLock,
       RwLock,
       atomic::{
+         AtomicIsize,
          AtomicUsize,
          Ordering,
       },
@@ -44,6 +45,20 @@ const MAX_CACHE_ENTRIES: usize = 8192;
 /// Snowflakes from 2015 on are far above this, so anything below is not an id.
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
 
+/// Whom a decoration is drawn for: a user, and the guild whose member list
+/// shows them. Message headers and the DM list have no guild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+   pub user:  u64,
+   pub guild: Option<u64>,
+}
+
+impl Target {
+   pub const fn user(user: u64) -> Self {
+      Self { user, guild: None }
+   }
+}
+
 /// Where decorations keyed by user id go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -67,8 +82,8 @@ impl Place {
 pub struct Decorations {
    place:  Place,
    active: AtomicUsize,
-   cache:  LazyLock<RwLock<HashMap<u64, CacheEntry>>>,
-   worker: OnceLock<mpsc::Sender<u64>>,
+   cache:  LazyLock<RwLock<HashMap<Target, CacheEntry>>>,
+   worker: OnceLock<mpsc::Sender<Target>>,
 }
 
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
@@ -101,16 +116,26 @@ impl Decorations {
       }
    }
 
-   /// Stores what the decorations drew for `user_id` and repaints when it
+   /// What has been drawn or queued for `user`, in every guild.
+   pub fn targets_of(&self, user: u64) -> Vec<Target> {
+      self.cache.read().map_or_default(|map| {
+         map.keys()
+            .filter(|target| target.user == user)
+            .copied()
+            .collect()
+      })
+   }
+
+   /// Stores what the decorations drew for `target` and repaints when it
    /// changed.
-   pub fn set_rendered(&self, user_id: u64, mut items: Vec<RenderedAccessory>) {
+   pub fn set_rendered(&self, target: Target, mut items: Vec<RenderedAccessory>) {
       items.sort_by_key(|a| a.priority);
       let changed = self.cache.write().is_ok_and(|mut map| {
          if map.len() > MAX_CACHE_ENTRIES {
             map.clear();
          }
-         let same = matches!(map.get(&user_id), Some(CacheEntry::Ready(old)) if *old == items);
-         map.insert(user_id, CacheEntry::Ready(items));
+         let same = matches!(map.get(&target), Some(CacheEntry::Ready(old)) if *old == items);
+         map.insert(target, CacheEntry::Ready(items));
          !same
       });
       if changed {
@@ -118,9 +143,9 @@ impl Decorations {
       }
    }
 
-   fn ensure_worker(&'static self) -> &'static mpsc::Sender<u64> {
+   fn ensure_worker(&'static self) -> &'static mpsc::Sender<Target> {
       self.worker.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<u64>();
+         let (tx, rx) = mpsc::channel::<Target>();
          let name = match self.place {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
@@ -135,14 +160,14 @@ impl Decorations {
                         batch.push(more);
                      }
                   }
-                  for uid in batch {
+                  for target in batch {
                      if self.active.load(Ordering::Acquire) == 0 {
                         break;
                      }
                      let items = phoenix_runtime::engine().map_or_default(|engine| {
-                        crate::js::ui::render_decorations(&engine, self.place, uid)
+                        crate::js::ui::render_decorations(&engine, self.place, target)
                      });
-                     self.set_rendered(uid, items);
+                     self.set_rendered(target, items);
                   }
                }
             });
@@ -150,10 +175,10 @@ impl Decorations {
       })
    }
 
-   /// What the decorations drew for `user_id`, queueing them when unknown.
-   pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+   /// What the decorations drew for `target`, queueing them when unknown.
+   pub fn lookup(&'static self, target: Target) -> Option<Vec<RenderedAccessory>> {
       if let Ok(map) = self.cache.read()
-         && let Some(entry) = map.get(&user_id)
+         && let Some(entry) = map.get(&target)
       {
          return match entry {
             CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
@@ -161,17 +186,17 @@ impl Decorations {
          };
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(&user_id) {
+         if map.contains_key(&target) {
             return false;
          }
          if map.len() > MAX_CACHE_ENTRIES {
             map.clear();
          }
-         map.insert(user_id, CacheEntry::Pending);
+         map.insert(target, CacheEntry::Pending);
          true
       });
       if queue {
-         let _ = self.ensure_worker().send(user_id);
+         let _ = self.ensure_worker().send(target);
       }
       None
    }
@@ -183,6 +208,10 @@ static ORIG_NAME_CHILD: OnceLock<NameChildFn> = OnceLock::new();
 static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
 const ENV_IS_FRAME: usize = usize::MAX;
 static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+/// Where the row keeps its `Option<GuildId>`, from the user id the
+/// environment points at, or [`NO_GUILD`].
+static GUILD_FROM_ID: AtomicIsize = AtomicIsize::new(NO_GUILD);
+const NO_GUILD: isize = isize::MIN;
 
 /// Locates the member row and hooks the calls adding its name, from
 /// `DllMain`.
@@ -194,7 +223,13 @@ pub fn install(image: &Image<'static>) {
    // Without it, decorations show their text instead of icons.
    gpui::locate_svg(image);
    match desktop::member_row(image) {
-      Ok(row) => install_name(image, &row.name),
+      Ok(row) => {
+         match row.guild {
+            Some(at) => GUILD_FROM_ID.store(at, Ordering::Release),
+            None => log::warn!("desktop members: the row's guild did not decode, guildId is null"),
+         }
+         install_name(image, &row.name);
+      },
       Err(err) => log::warn!("desktop members: {err}, skipping"),
    }
    match desktop::dm_row(image) {
@@ -262,7 +297,7 @@ unsafe extern "C" fn dm_child_detour(
       }
       slot(&DM_USER)
    };
-   decorate(row, user_id, DM_LEAD);
+   decorate(row, Target::user(user_id), DM_LEAD);
    row
 }
 
@@ -312,8 +347,9 @@ unsafe extern "C" fn name_child_detour(
    }
    // SAFETY: `frame` is the closure's environment, or what its decoded slot
    // holding the environment is addressed from; the environment holds a
-   // pointer to the member's user id.
-   let user_id = unsafe {
+   // pointer to the member's user id, a slot of the row's frame, which keeps
+   // the guild's `Option<GuildId>` at the decoded distance from it.
+   let target = unsafe {
       let env = match CLOSURE_SLOT.load(Ordering::Relaxed) {
          ENV_IS_FRAME => frame,
          slot => frame.add(slot).cast::<*const u8>().read_unaligned(),
@@ -328,29 +364,41 @@ unsafe extern "C" fn name_child_detour(
       if id.is_null() {
          return row;
       }
-      id.read_unaligned()
+      let guild = match GUILD_FROM_ID.load(Ordering::Relaxed) {
+         NO_GUILD => None,
+         at => {
+            let option = id.cast::<u8>().offset(at);
+            (option.cast::<u32>().read_unaligned() == 1)
+               .then(|| option.add(8).cast::<u64>().read_unaligned())
+               .filter(|&guild| guild >= MIN_SNOWFLAKE)
+         },
+      };
+      Target {
+         user: id.read_unaligned(),
+         guild,
+      }
    };
-   decorate(row, user_id, 0.0);
+   decorate(row, target, 0.0);
    row
 }
 
-/// Appends what the member decorations drew for `user_id` to `row`, `lead`
+/// Appends what the member decorations drew for `target` to `row`, `lead`
 /// pixels after the name.
-fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
-   if user_id < MIN_SNOWFLAKE {
+fn decorate(row: *mut c_void, target: Target, lead: f32) {
+   if target.user < MIN_SNOWFLAKE {
       return;
    }
-   if let Some(lines) = lines_for(user_id) {
+   if let Some(lines) = lines_for(target) {
       let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead));
    }
 }
 
-/// The text decorations drew for `user_id`, queueing them when unknown.
-fn lines_for(user_id: u64) -> Option<Vec<gpui::Piece>> {
+/// The text decorations drew for `target`, queueing them when unknown.
+fn lines_for(target: Target) -> Option<Vec<gpui::Piece>> {
    let lines = MEMBERS
-      .lookup(user_id)?
+      .lookup(target)?
       .iter()
-      .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
+      .filter(|item| !item.text.is_empty() || !item.icons.is_empty() || !item.spans.is_empty())
       .map(RenderedAccessory::piece)
       .collect::<Vec<_>>();
    (!lines.is_empty()).then_some(lines)

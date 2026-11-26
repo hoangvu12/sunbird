@@ -46,6 +46,7 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
+      Span,
    },
    context_menu::{
       self,
@@ -54,7 +55,10 @@ use crate::{
    emoji,
    icons,
    js::Desktop,
-   members::Place,
+   members::{
+      Place,
+      Target,
+   },
    modal::{
       self,
       ModalButton,
@@ -128,6 +132,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color: None,
          tint: None,
          icons: Vec::new(),
+         spans: Vec::new(),
       });
    }
    if let Some(obj) = value.as_object() {
@@ -147,7 +152,8 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          .flatten()
          .map(to_argb);
       let icons = parse_icons(obj);
-      if text.is_empty() && tint.is_none() && icons.is_empty() {
+      let spans = parse_spans(obj);
+      if text.is_empty() && tint.is_none() && icons.is_empty() && spans.is_empty() {
          return None;
       }
       return Some(RenderedAccessory {
@@ -156,6 +162,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color,
          tint,
          icons,
+         spans,
       });
    }
    None
@@ -181,6 +188,47 @@ fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
          Some((icons::register(&svg)?, color))
       })
       .collect()
+}
+
+/// `spans: [{ text, color, weight }]`, the non-empty ones. Mobile's `italic`
+/// and `bg` are not drawn on desktop.
+fn parse_spans(obj: &Object<'_>) -> Vec<Span> {
+   let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("spans") else {
+      return Vec::new();
+   };
+   list
+      .iter::<Object<'_>>()
+      .filter_map(Result::ok)
+      .take(16)
+      .filter_map(|span| {
+         let text = span.get::<_, Option<String>>("text").ok().flatten()?;
+         if text.is_empty() {
+            return None;
+         }
+         Some(Span {
+            text,
+            color: span
+               .get::<_, Option<f64>>("color")
+               .ok()
+               .flatten()
+               .map(to_argb),
+            weight: span
+               .get::<_, Option<f64>>("weight")
+               .ok()
+               .flatten()
+               .map(to_weight),
+         })
+      })
+      .collect()
+}
+
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped to CSS weights first"
+)]
+const fn to_weight(weight: f64) -> u16 {
+   weight.clamp(100.0, 900.0) as u16
 }
 
 fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAccessory> {
@@ -287,11 +335,11 @@ const fn api_name(place: Place) -> &'static str {
    }
 }
 
-/// Calls every decoration registered for `place` with `user_id`.
+/// Calls every decoration registered for `place` with `target`.
 fn evaluate_decorations_in_ctx<'js>(
    ctx: &Ctx<'js>,
    place: Place,
-   user_id: u64,
+   target: Target,
 ) -> Vec<RenderedAccessory> {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
@@ -301,7 +349,13 @@ fn evaluate_decorations_in_ctx<'js>(
    let Ok(arg) = Object::new(ctx.clone()) else {
       return Vec::new();
    };
-   let _ = arg.set("userId", user_id.to_string());
+   let _ = arg.set("userId", target.user.to_string());
+   if place == Place::Members {
+      let _ = target.guild.map_or_else(
+         || arg.set("guildId", Value::new_null(ctx.clone())),
+         |guild| arg.set("guildId", guild.to_string()),
+      );
+   }
 
    let mut out = Vec::new();
    for decoration in &snapshot {
@@ -317,9 +371,9 @@ fn evaluate_decorations_in_ctx<'js>(
    out
 }
 
-/// Evaluates every decoration registered for `place` with `user_id`.
-pub fn render_decorations(engine: &Engine, place: Place, user_id: u64) -> Vec<RenderedAccessory> {
-   engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, user_id))
+/// Evaluates every decoration registered for `place` with `target`.
+pub fn render_decorations(engine: &Engine, place: Place, target: Target) -> Vec<RenderedAccessory> {
+   engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, target))
 }
 
 /// `addMemberDecoration` and `addMessageHeaderDecoration`, which differ only
@@ -366,8 +420,14 @@ fn add_decoration<'js>(
       "update",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<String>| {
          if let Some(uid) = user_id.0.and_then(|s| s.parse::<u64>().ok()) {
-            let items = evaluate_decorations_in_ctx(&ctx, place, uid);
-            decorations.set_rendered(uid, items);
+            let mut targets = decorations.targets_of(uid);
+            if targets.is_empty() {
+               targets.push(Target::user(uid));
+            }
+            for target in targets {
+               let items = evaluate_decorations_in_ctx(&ctx, place, target);
+               decorations.set_rendered(target, items);
+            }
          } else {
             decorations.clear_cache();
             accessories::invalidate_discord_windows();

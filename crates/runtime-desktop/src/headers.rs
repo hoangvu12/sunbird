@@ -1,10 +1,12 @@
-//! Plugin icons after the author's name in message headers
+//! Plugin icons and text after the author's name in message headers
 //! (`phoenix.ui.addMessageHeaderDecoration`) on Desktop Phoenix.
 //!
 //! Headers are Discord's own `Rc<Node>` trees, not GPUI elements. Each display
 //! mode's header row adds the name wrapper with one `child_node` call, found by
 //! [`desktop::message_header`]; those calls are pointed at [`name_detour`],
-//! which adds the decorations' icons as Discord's node SVG leaves right after.
+//! which adds the decorations' icons as Discord's node SVG leaves right after,
+//! and their text as nodes of their own holding a text child
+//! ([`desktop::node_text`]), styled through the node's `StyleRefinement`.
 //!
 //! The header only knows the message id, so a worker looks its author up in
 //! Phoenix's message store once per message.
@@ -26,11 +28,14 @@ use phoenix_sigs::desktop;
 use crate::{
    accessories::{
       self,
+      Span,
       invalidate_discord_windows,
    },
+   gpui,
    members::{
       HEADERS,
       MIN_SNOWFLAKE,
+      Target,
    },
 };
 
@@ -40,6 +45,12 @@ type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void
 type SvgNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, f32) -> *mut u8;
 /// `push_svg(node, &leaf) -> node`, moving the leaf into a child.
 type PushSvgFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
+/// `node_new() -> node`.
+type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
+/// `node_style(&mut node) -> &mut StyleRefinement`.
+type NodeStyleFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
+/// `push_text(node, &text) -> node`, moving the `SharedString` into a child.
+type PushTextFn = unsafe extern "C" fn(*mut c_void, *mut gpui::SharedString) -> *mut c_void;
 
 /// Room for the leaf, which is 0x38 bytes on builds so far; a larger one turns
 /// the feature off.
@@ -57,6 +68,15 @@ pub(crate) struct Symbols {
    svg_color:  usize,
    /// `[frame+slot]` holds the message id at each site.
    slots:      Vec<usize>,
+   /// Without it, decorations draw only their icons.
+   text:       Option<TextSymbols>,
+}
+
+struct TextSymbols {
+   node_new:    NodeNewFn,
+   node_style:  NodeStyleFn,
+   push_text:   PushTextFn,
+   font_weight: Option<usize>,
 }
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -100,7 +120,7 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
 type Located = (Symbols, Vec<usize>, desktop::Frame);
 
 /// Finds [`Located`]. Runs before any hook goes in.
-pub fn locate(image: &Image<'_>) -> Result<Located, String> {
+pub fn locate(image: &Image<'static>) -> Result<Located, String> {
    let row = desktop::message_row(image)?;
    let body = desktop::message_body(image, row.func)?;
    let header = desktop::message_header(image, body.func)?;
@@ -111,6 +131,29 @@ pub fn locate(image: &Image<'_>) -> Result<Located, String> {
    if svg.size > LEAF_WORDS * 8 {
       return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
    }
+   let text = gpui::locate(image)
+      .then(gpui::layout)
+      .flatten()
+      .ok_or_else(|| "no GPUI layout".to_owned())
+      .and_then(|layout| Ok((desktop::node_text(image, &header, &layout.style)?, layout)));
+   let node_text = match text {
+      Ok((text, layout)) => {
+         // SAFETY: decoded from Discord's own calls: no arguments; the
+         // handle's address; the handle and the text's address.
+         Some(unsafe {
+            TextSymbols {
+               node_new:    std::mem::transmute::<usize, NodeNewFn>(text.new),
+               node_style:  std::mem::transmute::<usize, NodeStyleFn>(text.style),
+               push_text:   std::mem::transmute::<usize, PushTextFn>(text.push),
+               font_weight: layout.style.font_weight,
+            }
+         })
+      },
+      Err(err) => {
+         log::warn!("desktop headers: {err}, header decorations draw only icons");
+         None
+      },
+   };
    // SAFETY: decoded from Discord's own calls with these signatures: two
    // handles; `out`, path and the float size; the handle and the leaf's
    // address.
@@ -121,6 +164,7 @@ pub fn locate(image: &Image<'_>) -> Result<Located, String> {
          push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
          svg_color:  svg.color,
          slots:      header.sites.iter().map(|site| site.slot).collect(),
+         text:       node_text,
       }
    };
    let sites = header.sites.iter().map(|site| site.site).collect();
@@ -163,7 +207,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   map.insert(message_id, author);
                }
                // Queues the decorations, or redraws with ones already known.
-               if HEADERS.lookup(author).is_some() {
+               if HEADERS.lookup(Target::user(author)).is_some() {
                   invalidate_discord_windows();
                }
             }
@@ -172,9 +216,17 @@ fn resolver() -> &'static mpsc::Sender<u64> {
    })
 }
 
-/// The icons the header decorations drew for the author of the message at
-/// `frame`, queueing what is unknown.
-fn icons(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<(&'static str, Option<u32>)> {
+/// One thing a header decoration draws.
+enum Draw {
+   Icon(&'static str, Option<u32>),
+   Text(Span),
+}
+
+/// What the header decorations drew for the author of the message at
+/// `frame`, queueing what is unknown. Each decoration draws its icons, then
+/// its spans; its plain `text` only when it has neither, where icons stand in
+/// for text.
+fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<Draw> {
    let Some(&slot) = symbols.slots.get(site) else {
       return Vec::new();
    };
@@ -183,16 +235,85 @@ fn icons(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<(&'static str,
    if message_id < MIN_SNOWFLAKE {
       return Vec::new();
    }
+   let text = symbols.text.is_some();
    author_of(message_id)
-      .and_then(|author| HEADERS.lookup(author))
+      .and_then(|author| HEADERS.lookup(Target::user(author)))
       .unwrap_or_default()
       .into_iter()
-      .flat_map(|item| item.icons)
+      .flat_map(|item| {
+         let mut spans = item.spans;
+         if spans.is_empty() && item.icons.is_empty() && !item.text.is_empty() {
+            spans.push(Span {
+               text:   item.text,
+               color:  item.color,
+               weight: None,
+            });
+         }
+         let spans = if text { spans } else { Vec::new() };
+         item
+            .icons
+            .into_iter()
+            .map(|(path, color)| Draw::Icon(path, color))
+            .chain(spans.into_iter().map(Draw::Text))
+            .collect::<Vec<_>>()
+      })
       .collect()
 }
 
-/// `child_node` adding the name wrapper, then the decorations' icons. The
-/// island hands it what the builder's frame slots are addressed from as
+/// Adds the SVG leaf of `path` to `node`, returning its handle.
+fn push_icon(symbols: &Symbols, node: *mut c_void, path: &str, color: Option<u32>) -> *mut c_void {
+   let mut leaf = [0u64; LEAF_WORDS];
+   let leaf = leaf.as_mut_ptr().cast::<u8>();
+   // SAFETY: `leaf` has room for the node SVG leaf; Discord copies `path` into
+   // its own string, and `push_svg` moves the leaf into the node and returns
+   // the node's handle, which may be a fresh clone.
+   unsafe {
+      (symbols.svg_new)(leaf, path.as_ptr(), path.len(), ICON_SIZE);
+      if let Some(argb) = color {
+         leaf.add(symbols.svg_color).cast::<u32>().write_unaligned(1);
+         leaf
+            .add(symbols.svg_color + 4)
+            .cast::<u32>()
+            .write_unaligned(accessories::argb_to_rgba(argb));
+      }
+      (symbols.push_svg)(node, leaf)
+   }
+}
+
+/// Adds `span` to `node` as a node of its own holding the text, returning
+/// `node`'s handle. Its font comes from the header row.
+fn push_span(symbols: &Symbols, text: &TextSymbols, node: *mut c_void, span: &Span) -> *mut c_void {
+   // SAFETY: `node_new` takes nothing and returns a fresh handle.
+   let mut leaf = unsafe { (text.node_new)() };
+   if leaf.is_null() {
+      return node;
+   }
+   // SAFETY: `leaf` is the only handle to its node, so the accessor returns
+   // that node's own `StyleRefinement`, which outlives these writes.
+   let style = gpui::Style::from_raw(unsafe { (text.node_style)(&raw mut leaf) });
+   if let Some(style) = style {
+      style.float(style.at.flex_shrink, 0.0);
+      if let Some(argb) = span.color {
+         style.hsla(style.at.text_color, gpui::argb_to_hsla(argb));
+      }
+      if let (Some(weight), Some(field)) = (span.weight, text.font_weight) {
+         style.float(field, f32::from(weight));
+      }
+   }
+   let mut string = gpui::SharedString::from_str(&span.text);
+   // SAFETY: `push_text` moves the `SharedString`, on Discord's heap or
+   // static, into the node, and `child_node` moves the node into `node`.
+   unsafe {
+      leaf = (text.push_text)(leaf, &raw mut string);
+      if leaf.is_null() {
+         return node;
+      }
+      (symbols.child_node)(node, leaf)
+   }
+}
+
+/// `child_node` adding the name wrapper, then the decorations' icons and text.
+/// The island hands it what the builder's frame slots are addressed from as
 /// `frame`.
 unsafe extern "C" fn name_detour<const SITE: usize>(
    node: *mut c_void,
@@ -207,26 +328,15 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    if !HEADERS.active() || node.is_null() || frame.is_null() {
       return node;
    }
-   let Ok(icons) = std::panic::catch_unwind(|| icons(symbols, SITE, frame)) else {
+   let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
-   for (path, color) in icons {
-      let mut leaf = [0u64; LEAF_WORDS];
-      let leaf = leaf.as_mut_ptr().cast::<u8>();
-      // SAFETY: `leaf` has room for the node SVG leaf; Discord copies `path`
-      // into its own string, and `push_svg` moves the leaf into the node and
-      // returns the node's handle, which may be a fresh clone.
-      unsafe {
-         (symbols.svg_new)(leaf, path.as_ptr(), path.len(), ICON_SIZE);
-         if let Some(argb) = color {
-            leaf.add(symbols.svg_color).cast::<u32>().write_unaligned(1);
-            leaf
-               .add(symbols.svg_color + 4)
-               .cast::<u32>()
-               .write_unaligned(accessories::argb_to_rgba(argb));
-         }
-         node = (symbols.push_svg)(node, leaf);
-      }
+   for draw in drawn {
+      node = match (&draw, &symbols.text) {
+         (Draw::Icon(path, color), _) => push_icon(symbols, node, path, *color),
+         (Draw::Text(span), Some(text)) => push_span(symbols, text, node, span),
+         (Draw::Text(_), None) => node,
+      };
       if node.is_null() {
          break;
       }
