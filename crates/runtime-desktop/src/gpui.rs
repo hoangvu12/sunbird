@@ -607,6 +607,13 @@ pub struct Style {
 }
 
 impl Style {
+   /// The `StyleRefinement` at `ptr`, like the one a header node's style
+   /// accessor returns, after [`locate`].
+   pub fn from_raw(ptr: *mut u8) -> Option<Self> {
+      let at = &SYMBOLS.get()?.layout.style;
+      (!ptr.is_null()).then_some(Self { ptr, at })
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that

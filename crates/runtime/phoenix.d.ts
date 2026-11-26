@@ -1217,13 +1217,28 @@ declare namespace Phoenix {
     uri?: string;
   }
 
+  /// A piece of styled text. `color` is 32-bit ARGB and `weight` a CSS font weight (100 to 900).
+  interface RenderedSpan {
+    text: string;
+    color?: number;
+    weight?: number;
+  }
+
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
   /// `icons` are drawn in place of `text` where the client can draw them (member and header
-  /// decorations), and `text` shows everywhere else.
+  /// decorations), and `text` shows everywhere else. `spans` are drawn as styled text where the
+  /// client can style it (header decorations on desktop, after any `icons`), and joined as
+  /// `text`, in the first span's color, everywhere else.
   type Rendered =
     | string
-    | { text?: string; color?: number; tint?: number; icons?: RenderedIcon[] }
+    | {
+        text?: string;
+        color?: number;
+        tint?: number;
+        icons?: RenderedIcon[];
+        spans?: RenderedSpan[];
+      }
     | null
     | undefined
     | false;
@@ -1398,15 +1413,18 @@ declare namespace Phoenix {
       render(ctx: MessageContext): Rendered | Promise<Rendered>;
     }): Remover;
     /// Text or icons after a user's name in the member list and on their DM in the DM list.
-    /// Absent on runtimes from before it. It runs once per user, and the result is kept until
-    /// `update(userId)`.
+    /// Absent on runtimes from before it. It runs once per user and guild, and the result is kept
+    /// until `update(userId)`. `guildId` is the guild whose member list shows the user, and `null`
+    /// in the DM list, in group DMs and on runtimes that cannot read it.
     addMemberDecoration?(options: {
       priority?: number;
-      render(ctx: { userId: string }): Rendered;
+      render(ctx: { userId: string; guildId?: string | null }): Rendered;
     }): Remover;
-    /// Icons right after the author's name in message headers. Absent on runtimes from before it.
-    /// Only `icons` are drawn. Like `addMemberDecoration`, it runs once per author and the result
-    /// is kept until `update(userId)`.
+    /// Icons and text right after the author's name in message headers. Absent on runtimes from
+    /// before it. A decoration draws its `icons`, then its `spans`; its plain `text` and `color`
+    /// only when it has neither. Text takes the header's font. Runtimes from before text draw only
+    /// `icons`. Like `addMemberDecoration`, it runs once per author and the result is kept until
+    /// `update(userId)`.
     addMessageHeaderDecoration?(options: {
       priority?: number;
       render(ctx: { userId: string }): Rendered;

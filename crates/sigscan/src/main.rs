@@ -242,8 +242,15 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                   Some(slot) => format!("frame +{slot:#x}"),
                   None => format!("closure in {}", row.name.frame),
                };
+               let guild = row.guild.map_or_else(
+                  || "no guild".to_owned(),
+                  |at| {
+                     let sign = if at < 0 { '-' } else { '+' };
+                     format!("guild at id {sign}{:#x}", at.unsigned_abs())
+                  },
+               );
                format!(
-                  "{} (name calls {:x?}, {closure}, env +{:#x})",
+                  "{} (name calls {:x?}, {closure}, env +{:#x}, {guild})",
                   at(row.func),
                   row.name.sites,
                   row.name.env
@@ -411,27 +418,48 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                })
                .map_err(Clone::clone),
          );
+         let header = row
+            .as_ref()
+            .map_err(|_| "needs the message row".to_owned())
+            .and_then(|row| desktop::message_body(image, row.func))
+            .and_then(|body| desktop::message_header(image, body.func));
          report(
             "message header",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| desktop::message_body(image, row.func))
-               .and_then(|body| desktop::message_header(image, body.func))
-               .map(|header| {
-                  let sites = header
-                     .sites
-                     .iter()
-                     .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
-                     .collect::<Vec<_>>()
-                     .join(", ");
+            header.as_ref().map_err(Clone::clone).map(|header| {
+               let sites = header
+                  .sites
+                  .iter()
+                  .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
+                  .collect::<Vec<_>>()
+                  .join(", ");
+               format!(
+                  "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} (color \
+                   +{:#x})",
+                  at(header.child_node),
+                  at(header.svg.new),
+                  at(header.svg.push),
+                  header.svg.size,
+                  header.svg.color
+               )
+            }),
+         );
+         report(
+            "header text",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| {
+                  let layouts = layouts
+                     .as_ref()
+                     .map_err(|_| "needs the layouts".to_owned())?;
+                  desktop::node_text(image, header, &layouts.style)
+               })
+               .map(|text| {
                   format!(
-                     "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} \
-                      (color +{:#x})",
-                     at(header.child_node),
-                     at(header.svg.new),
-                     at(header.svg.push),
-                     header.svg.size,
-                     header.svg.color
+                     "node_new {}, node_style {}, push_text {}",
+                     at(text.new),
+                     at(text.style),
+                     at(text.push)
                   )
                }),
          );
