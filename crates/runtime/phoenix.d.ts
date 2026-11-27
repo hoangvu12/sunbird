@@ -1421,6 +1421,9 @@ declare namespace Phoenix {
     badge?: number | string;
     /// 32-bit ARGB icon color.
     tint?: number;
+    /// Draws the button as this muted text across the rail instead of a 48 px tile, like
+    /// Vencord's server list text buttons. `icon` and `badge` are then not drawn.
+    label?: string;
     priority?: number;
     onPress(): void;
   }
@@ -1428,6 +1431,8 @@ declare namespace Phoenix {
   interface RailButtonPatch {
     icon?: string | null;
     tooltip?: string;
+    /// `null` switches back to the tile.
+    label?: string | null;
     /// `null` or `0` hides the badge.
     badge?: number | string | null;
     /// `null` resets to the default color.

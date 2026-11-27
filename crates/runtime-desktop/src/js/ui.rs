@@ -1089,6 +1089,9 @@ fn add_server_rail_button<'js>(
       .unwrap_or_default();
    let badge = parse_badge(&options.get::<_, Value<'js>>("badge")?);
    let tint = options.get::<_, Option<f64>>("tint")?.map(to_argb);
+   let label = options
+      .get::<_, Option<String>>("label")?
+      .filter(|label| !label.is_empty());
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let on_press = options.get::<_, Function<'js>>("onPress")?;
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1120,6 +1123,7 @@ fn add_server_rail_button<'js>(
       tint,
       tooltip,
       badge,
+      label,
    });
 
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
@@ -1147,7 +1151,17 @@ fn add_server_rail_button<'js>(
             .get::<_, Value<'js>>("tint")
             .ok()
             .filter(|value| !value.is_undefined());
+         let label = patch
+            .get::<_, Value<'js>>("label")
+            .ok()
+            .filter(|value| !value.is_undefined());
          crate::rail::patch(id, |button| {
+            if let Some(label) = label {
+               button.label = label
+                  .as_string()
+                  .and_then(|text| text.to_string().ok())
+                  .filter(|text| !text.is_empty());
+            }
             if let Some(icon) = icon {
                let svg = icon.as_string().and_then(|svg| svg.to_string().ok());
                button.icon = rail_icon(svg.as_deref());

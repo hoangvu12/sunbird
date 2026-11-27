@@ -89,6 +89,9 @@ pub struct RailButton {
    pub tint:     Option<u32>,
    pub tooltip:  String,
    pub badge:    Option<String>,
+   /// Draws the button as this text across the rail instead of a tile, as
+   /// Vencord's server list text buttons look.
+   pub label:    Option<String>,
 }
 
 static ORIG_ITEM: OnceLock<RenderItemFn> = OnceLock::new();
@@ -109,6 +112,8 @@ const SLOT_RADIUS: f32 = 16.0;
 /// Discord's dark rail item background and icon color.
 const SLOT_BG: u32 = 0xFF31_3338;
 const ICON_COLOR: u32 = 0xFFDB_DEE1;
+/// Discord's default interactive icon color, which Vencord's text buttons use.
+const LABEL_COLOR: u32 = 0xFF94_9BA4;
 const BADGE_BG: u32 = 0xFFF2_3F43;
 const BADGE_TEXT: u32 = 0xFFFF_FFFF;
 const ALIGN_CENTER: u8 = 4;
@@ -323,6 +328,9 @@ fn add_buttons(sret: *mut RawAnyElement) {
 /// A full-width row centering the button's 48 px slot, as the rail centers
 /// its guild icons.
 fn button_row(button: &RailButton) -> Option<RawDiv> {
+   if let Some(label) = &button.label {
+      return label_row(button, label);
+   }
    let mut row = gpui::h_row(0.0, false)?;
    gpui::style_div(&mut row, |s| {
       s.length(s.at.size[0], W_FULL);
@@ -353,6 +361,22 @@ fn button_row(button: &RailButton) -> Option<RawDiv> {
       return None;
    }
    Some(gpui::push_div(row, slot))
+}
+
+/// Muted text centered across the rail, the whole row taking presses.
+fn label_row(button: &RailButton, label: &str) -> Option<RawDiv> {
+   let mut row = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.padding[0], gpui_px(2.0));
+      s.length(s.at.padding[2], gpui_px(2.0));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+   });
+   let color = gpui::argb_to_hsla(button.tint.unwrap_or(LABEL_COLOR));
+   let text = gpui::text_div(label, color, 14.0)?;
+   row = gpui::push_div(row, text);
+   listen(&mut row, button.id, rail_pressed).then_some(row)
 }
 
 /// A red count pill at the slot's bottom-right corner, as Discord marks
