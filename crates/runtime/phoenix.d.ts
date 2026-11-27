@@ -1423,11 +1423,12 @@ declare namespace Phoenix {
     /// Icons and text right after the author's name in message headers. Absent on runtimes from
     /// before it. A decoration draws its `icons`, then its `spans`; its plain `text` and `color`
     /// only when it has neither. Text takes the header's font. Runtimes from before text draw only
-    /// `icons`. Like `addMemberDecoration`, it runs once per author and the result is kept until
-    /// `update(userId)`.
+    /// `icons`. It runs once per author and channel, with the channel and its guild (`null` in
+    /// DMs, and absent on runtimes from before them), and the result is kept until
+    /// `update(userId)`, which redraws the author everywhere.
     addMessageHeaderDecoration?(options: {
       priority?: number;
-      render(ctx: { userId: string }): Rendered;
+      render(ctx: { userId: string; guildId?: string | null; channelId?: string | null }): Rendered;
     }): Remover;
     /// A row in the message long-press menu, above Delete. The menu closes on press.
     addMessageAction(options: {

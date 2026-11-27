@@ -45,17 +45,23 @@ const MAX_CACHE_ENTRIES: usize = 8192;
 /// Snowflakes from 2015 on are far above this, so anything below is not an id.
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
 
-/// Whom a decoration is drawn for: a user, and the guild whose member list
-/// shows them. Message headers and the DM list have no guild.
+/// Whom a decoration is drawn for: a user, the guild whose member list shows
+/// them or whose channel they wrote in, and for message headers that channel.
+/// DMs and the DM list have no guild.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
-   pub user:  u64,
-   pub guild: Option<u64>,
+   pub user:    u64,
+   pub guild:   Option<u64>,
+   pub channel: Option<u64>,
 }
 
 impl Target {
    pub const fn user(user: u64) -> Self {
-      Self { user, guild: None }
+      Self {
+         user,
+         guild: None,
+         channel: None,
+      }
    }
 }
 
@@ -376,6 +382,7 @@ unsafe extern "C" fn name_child_detour(
       Target {
          user: id.read_unaligned(),
          guild,
+         channel: None,
       }
    };
    decorate(row, target, 0.0);

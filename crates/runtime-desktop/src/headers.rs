@@ -8,8 +8,8 @@
 //! and their text as nodes of their own holding a text child
 //! ([`desktop::node_text`]), styled through the node's `StyleRefinement`.
 //!
-//! The header only knows the message id, so a worker looks its author up in
-//! Phoenix's message store once per message.
+//! The header only knows the message id, so a worker looks its author,
+//! channel and guild up in Phoenix's store once per message.
 
 use std::{
    collections::HashMap,
@@ -171,21 +171,23 @@ pub fn locate(image: &Image<'static>) -> Result<Located, String> {
    Ok((symbols, sites, header.frame))
 }
 
-/// Message id to author id, `0` while the lookup is pending or found nothing.
-static AUTHORS: LazyLock<RwLock<HashMap<u64, u64>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Message id to its author, channel and guild, `None` while the lookup is
+/// pending or when it found nothing.
+static AUTHORS: LazyLock<RwLock<HashMap<u64, Option<Target>>>> =
+   LazyLock::new(|| RwLock::new(HashMap::new()));
 static RESOLVER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 const MAX_AUTHORS: usize = 8192;
 
-/// The author of `message_id`, queueing the store lookup when unknown.
-fn author_of(message_id: u64) -> Option<u64> {
-   if let Some(&author) = AUTHORS.read().ok()?.get(&message_id) {
-      return (author != 0).then_some(author);
+/// Who sent `message_id` and where, queueing the store lookup when unknown.
+fn author_of(message_id: u64) -> Option<Target> {
+   if let Some(&target) = AUTHORS.read().ok()?.get(&message_id) {
+      return target;
    }
    let queue = AUTHORS.write().is_ok_and(|mut map| {
       if map.len() > MAX_AUTHORS {
          map.clear();
       }
-      map.insert(message_id, 0).is_none()
+      map.insert(message_id, None).is_none()
    });
    if queue {
       let _ = resolver().send(message_id);
@@ -200,14 +202,14 @@ fn resolver() -> &'static mpsc::Sender<u64> {
          .name("sunbird-authors".to_owned())
          .spawn(move || {
             while let Ok(message_id) = rx.recv() {
-               let Some(author) = crate::js::ui::cached_author(message_id) else {
+               let Some(target) = crate::js::ui::cached_author(message_id) else {
                   continue;
                };
                if let Ok(mut map) = AUTHORS.write() {
-                  map.insert(message_id, author);
+                  map.insert(message_id, Some(target));
                }
                // Queues the decorations, or redraws with ones already known.
-               if HEADERS.lookup(Target::user(author)).is_some() {
+               if HEADERS.lookup(target).is_some() {
                   invalidate_discord_windows();
                }
             }
@@ -237,7 +239,7 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<Draw> {
    }
    let text = symbols.text.is_some();
    author_of(message_id)
-      .and_then(|author| HEADERS.lookup(Target::user(author)))
+      .and_then(|target| HEADERS.lookup(target))
       .unwrap_or_default()
       .into_iter()
       .flat_map(|item| {

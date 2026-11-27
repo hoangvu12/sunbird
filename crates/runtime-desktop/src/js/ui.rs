@@ -552,11 +552,15 @@ fn evaluate_decorations_in_ctx<'js>(
       return Vec::new();
    };
    let _ = arg.set("userId", target.user.to_string());
-   if place == Place::Members {
-      let _ = target.guild.map_or_else(
-         || arg.set("guildId", Value::new_null(ctx.clone())),
-         |guild| arg.set("guildId", guild.to_string()),
+   let set_id = |key: &str, id: Option<u64>| {
+      let _ = id.map_or_else(
+         || arg.set(key, Value::new_null(ctx.clone())),
+         |id| arg.set(key, id.to_string()),
       );
+   };
+   set_id("guildId", target.guild);
+   if place == Place::Headers {
+      set_id("channelId", target.channel);
    }
 
    let mut out = Vec::new();
@@ -699,11 +703,38 @@ fn add_message_accessory<'js>(
    Ok(remove)
 }
 
-/// The author of `message_id` in Phoenix's message store.
-pub fn cached_author(message_id: u64) -> Option<u64> {
-   let json = cached_message_and_me(0, message_id).0?;
-   let message = serde_json::from_str::<serde_json::Value>(&json).ok()?;
-   message.get("author")?.get("id")?.as_str()?.parse().ok()
+/// Who sent `message_id` and where, from Phoenix's store. Messages are keyed
+/// `<channel>:<message>` and channels `<guild>:<channel>`, each zero-padded to
+/// 20 digits, with a zero guild for DMs.
+pub fn cached_author(message_id: u64) -> Option<Target> {
+   let state = phoenix_runtime::state()?;
+   let db = store::database(&state.files_dir()).ok()?;
+   let rows = store::query(&db, "SELECT k, v FROM messages WHERE k LIKE ? LIMIT 1", &[
+      format!("%:{message_id:020}"),
+   ])
+   .ok()?;
+   let message =
+      serde_json::from_str::<serde_json::Value>(rows.first("v").and_then(Cell::text)?).ok()?;
+   let user = message.get("author")?.get("id")?.as_str()?.parse().ok()?;
+   let snowflake = |id: &str| id.parse::<u64>().ok().filter(|&id| id != 0);
+   let channel = rows
+      .first("k")
+      .and_then(Cell::text)
+      .and_then(|key| snowflake(key.split_once(':')?.0));
+   let guild = channel
+      .and_then(|channel| {
+         let rows = store::query(&db, "SELECT k FROM channels WHERE k LIKE ? LIMIT 1", &[
+            format!("%:{channel:020}"),
+         ])
+         .ok()?;
+         snowflake(rows.first("k").and_then(Cell::text)?.split_once(':')?.0)
+      })
+      .or_else(|| snowflake(message.get("guild_id")?.as_str()?));
+   Some(Target {
+      user,
+      guild,
+      channel,
+   })
 }
 
 fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
