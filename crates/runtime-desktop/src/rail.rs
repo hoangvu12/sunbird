@@ -9,9 +9,14 @@
 //! ([`desktop::press_listener`]), which [`listen`] also lends the header and
 //! composer buttons.
 //!
-//! The rail is a virtual list that keeps a row's first measured height, so
-//! when the buttons change, the next Home render asks the list to measure the
-//! row again ([`desktop::rail_list`]) and redraws.
+//! Limitation: the rail is mana's `VirtualList`, which keeps the height it
+//! measured for Home's row. Buttons registered before the rail first draws
+//! show; buttons added later grow Home's element but not its row, so they are
+//! clipped under the first server, and removed ones leave their space, until
+//! Discord restarts. Invalidating the row ([`desktop::rail_list`]) from this
+//! renderer is not an option: the renderer runs while the list lays its rows
+//! out, and doing it there left Home's row shorter than Home with every
+//! button hidden.
 
 use std::{
    cell::Cell,
@@ -23,8 +28,6 @@ use std::{
       RwLock,
       atomic::{
          AtomicBool,
-         AtomicU32,
-         AtomicU64,
          Ordering,
       },
    },
@@ -61,11 +64,6 @@ type RenderItemFn = unsafe extern "C" fn(
 type HomeCallFn =
    unsafe extern "C" fn(usize, usize, usize, usize, u64, u64, u64, u64, u64, u64) -> usize;
 
-/// The list's row at an index, `(out, &handle, index) -> out`.
-type RowAtFn = unsafe extern "C" fn(*mut [u64; 2], *const c_void, usize) -> *mut [u64; 2];
-/// Marks the row with a key unmeasured, `(&handle, key)`.
-type InvalidateFn = unsafe extern "C" fn(*const c_void, u64);
-
 type ListenerPushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 type IsHoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
@@ -80,19 +78,6 @@ struct PressSymbols {
 // SAFETY: function pointers into `Discord.exe` and plain offsets.
 unsafe impl Send for PressSymbols {}
 unsafe impl Sync for PressSymbols {}
-
-struct ListSymbols {
-   handle:     usize,
-   borrow:     usize,
-   row_at:     RowAtFn,
-   row_tag:    usize,
-   row_none:   u8,
-   invalidate: InvalidateFn,
-}
-
-// SAFETY: as `PressSymbols`.
-unsafe impl Send for ListSymbols {}
-unsafe impl Sync for ListSymbols {}
 
 /// A button as the rail draws it.
 #[derive(Clone, Debug)]
@@ -112,14 +97,6 @@ static PRESS: OnceLock<PressSymbols> = OnceLock::new();
 static BUTTONS: RwLock<Vec<RailButton>> = RwLock::new(Vec::new());
 /// Whether any button is registered, so the renderer skips the lock without.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static LIST: OnceLock<ListSymbols> = OnceLock::new();
-/// Bumped on every button change; [`remeasure`] catches Home's row up to it.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-static MEASURED: AtomicU64 = AtomicU64::new(0);
-/// Redraws asked for while the list was borrowed, since the last change.
-static RETRIES: AtomicU32 = AtomicU32::new(0);
-/// Busy renders that ask for another frame before waiting for Discord's own.
-const MAX_RETRIES: u32 = 3;
 
 thread_local! {
    static HOME_RENDERED: Cell<bool> = const { Cell::new(false) };
@@ -194,22 +171,6 @@ pub fn install(image: &Image<'static>) {
    };
    // SAFETY: the trampoline replays the prologue and jumps past it.
    let _ = ORIG_ITEM.set(unsafe { std::mem::transmute::<usize, RenderItemFn>(trampoline) });
-   match desktop::rail_list(image) {
-      Ok(list) => {
-         // SAFETY: shape-checked by `sigs`: the list state's own methods.
-         let _ = LIST.set(unsafe {
-            ListSymbols {
-               handle:     list.handle,
-               borrow:     list.borrow,
-               row_at:     std::mem::transmute::<usize, RowAtFn>(list.row_at),
-               row_tag:    list.row_tag,
-               row_none:   list.row_none,
-               invalidate: std::mem::transmute::<usize, InvalidateFn>(list.invalidate),
-            }
-         });
-      },
-      Err(err) => log::warn!("desktop rail: {err}, buttons added later may be cut off"),
-   }
    log::info!(
       "desktop rail: hooked the rail items @ {:#x} (home call {:#x})",
       rail.func,
@@ -262,7 +223,7 @@ pub fn upsert(button: RailButton) {
    list.sort_by_key(|b| (b.priority, b.id));
    ACTIVE.store(true, Ordering::Release);
    drop(list);
-   changed();
+   crate::accessories::invalidate_discord_windows();
 }
 
 /// Changes the button with `id` in place.
@@ -272,7 +233,7 @@ pub fn patch(id: u64, change: impl FnOnce(&mut RailButton)) {
       change(button);
    }
    drop(list);
-   changed();
+   crate::accessories::invalidate_discord_windows();
 }
 
 pub fn remove(ids: &[u64]) {
@@ -283,56 +244,6 @@ pub fn remove(ids: &[u64]) {
    list.retain(|b| !ids.contains(&b.id));
    ACTIVE.store(!list.is_empty(), Ordering::Release);
    drop(list);
-   changed();
-}
-
-/// Redraws, with Home's row to be measured again.
-fn changed() {
-   GENERATION.fetch_add(1, Ordering::AcqRel);
-   RETRIES.store(0, Ordering::Release);
-   crate::accessories::invalidate_discord_windows();
-}
-
-/// Asks the rail's list to measure Home's row again once per button change,
-/// from the Home render, then redraws so the next frame measures it. The list
-/// state is left alone while anything borrows it, and tried again on a few
-/// more frames, then on Discord's next Home render.
-fn remeasure(rail: *mut c_void, index: usize) {
-   let Some(sym) = LIST.get() else {
-      return;
-   };
-   let generation = GENERATION.load(Ordering::Acquire);
-   if MEASURED.load(Ordering::Acquire) == generation || rail.is_null() {
-      return;
-   }
-   // SAFETY: `rail` is the `RailModel` the renderer was handed, holding the
-   // list's `Rc<RefCell<VirtualListState>>` at `handle`, decoded by `sigs`.
-   // Its allocation holds the `RefCell`'s borrow flag at `borrow`. This is
-   // Discord's UI thread, the only one touching the list.
-   unsafe {
-      let handle = rail.cast::<u8>().add(sym.handle).cast::<c_void>();
-      let rc = handle.cast::<*const u8>().read_unaligned();
-      if rc.is_null() {
-         return;
-      }
-      let free = || rc.add(sym.borrow).cast::<isize>().read_unaligned() == 0;
-      if !free() {
-         if RETRIES.fetch_add(1, Ordering::AcqRel) < MAX_RETRIES {
-            crate::accessories::invalidate_discord_windows();
-         }
-         return;
-      }
-      let mut row = [0u64; 2];
-      (sym.row_at)(&raw mut row, handle, index);
-      let tag = row.as_ptr().cast::<u8>().add(sym.row_tag).read();
-      if tag == sym.row_none || !free() {
-         log::info!("desktop rail: no list row {index} to measure again");
-      } else {
-         (sym.invalidate)(handle, row[0]);
-         log::info!("desktop rail: measuring Home's row {index} again");
-      }
-   }
-   MEASURED.store(generation, Ordering::Release);
    crate::accessories::invalidate_discord_windows();
 }
 
@@ -375,9 +286,6 @@ unsafe extern "C" fn item_detour(
    // SAFETY: forwards the renderer's own arguments.
    let out = unsafe { orig(sret, rail, index, a3, s0, s1, s2, s3, s4, s5) };
    let home = HOME_RENDERED.with(|seen| seen.replace(outer));
-   if home {
-      let _ = std::panic::catch_unwind(|| remeasure(rail, index));
-   }
    if home && !out.is_null() && ACTIVE.load(Ordering::Acquire) {
       let _ = std::panic::catch_unwind(|| add_buttons(out));
    }
