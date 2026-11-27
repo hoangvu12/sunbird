@@ -4668,3 +4668,11 @@ pub use buttons::{
    composer_buttons,
    header_toolbar,
 };
+
+mod trust;
+
+pub use trust::{
+   Check,
+   suspicious_download,
+   trusted_domain,
+};

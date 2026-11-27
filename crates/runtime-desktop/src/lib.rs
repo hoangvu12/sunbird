@@ -23,6 +23,7 @@ mod rail;
 mod relative_time;
 mod settings;
 mod staff;
+mod trust;
 
 use std::{
    ffi::c_void,
@@ -129,6 +130,7 @@ pub fn prepare() -> Result<(), Error> {
    badges::install(&image);
    emoji::install(&image);
    relative_time::install(&image);
+   trust::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {

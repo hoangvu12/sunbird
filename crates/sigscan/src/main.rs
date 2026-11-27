@@ -505,6 +505,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
+         let check = |check: desktop::Check| {
+            format!("{} ({}-byte entry)", at(check.func), check.prologue.len)
+         };
+         report("trusted domain", desktop::trusted_domain(image).map(check));
+         report(
+            "suspicious download",
+            desktop::suspicious_download(image).map(check),
+         );
       },
       Machine::Aarch64 if macho && image.file_name() == macos::EXECUTABLE => {
          report("access gate", macos::access_gate(image).map(at));

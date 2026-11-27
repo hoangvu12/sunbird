@@ -1019,6 +1019,11 @@ declare namespace Phoenix {
     /// Relative times ("3 hours ago", "in 2 days", `<t:..:R>`) round down instead of to the
     /// nearest unit, so 1 hour 50 minutes reads "an hour ago".
     readonly dontRoundTimestamps?: Tweak;
+    /// Skips the "Leaving Discord" warning on websites (`links`) and the "Potential Dangerous
+    /// Download" warning (`files`). A missing option counts as `true`; enables merge, so a half is
+    /// on while any enable asks for it. Links that open an app and known abusive domains still
+    /// warn.
+    readonly alwaysTrust?: Tweak<{ links?: boolean; files?: boolean }>;
   }
 
   interface Bridge {
