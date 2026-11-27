@@ -383,16 +383,21 @@ pub fn install(image: &Image<'static>) {
       },
    };
 
-   // SAFETY: runs from `prepare` before Discord threads execute;
-   // `build_context_menu_detour` matches `MessageContextMenu`'s 8-arg sret ABI.
-   let orig_build = unsafe {
-      crate::hook::<BuildMenuFn>(
-         image,
-         |pro| pro.row,
-         menu.build_fn,
-         build_context_menu_detour as *const () as usize,
-         "desktop context menu: hook failed",
-      )
+   let orig_build = if crate::switches::skip(crate::switches::Group::MessageMenu, "message menu") {
+      None
+   } else {
+      // SAFETY: runs from `prepare` before Discord threads execute;
+      // `build_context_menu_detour` matches `MessageContextMenu`'s 8-arg sret
+      // ABI.
+      unsafe {
+         crate::hook::<BuildMenuFn>(
+            image,
+            |pro| pro.row,
+            menu.build_fn,
+            build_context_menu_detour as *const () as usize,
+            "desktop context menu: hook failed",
+         )
+      }
    };
 
    // SAFETY: every address was validated by `desktop::message_context_menu`.
@@ -429,7 +434,7 @@ pub fn install(image: &Image<'static>) {
          menu.layout,
       );
    }
-   if crate::WINDOWS_CODE {
+   if crate::WINDOWS_CODE && !crate::switches::skip(crate::switches::Group::Menus, "menus") {
       install_builders(image);
       install_search(image, &menu);
    }

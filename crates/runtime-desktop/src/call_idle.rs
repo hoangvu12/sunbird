@@ -48,6 +48,15 @@ fn keep_island() -> Vec<u8> {
 
 /// Hooks the calls from [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>) {
+   if !crate::switches::skip(crate::switches::Group::CallIdle, "call idle") {
+      install_call_idle(image);
+   }
+   if !crate::switches::skip(crate::switches::Group::Afk, "afk timeout") {
+      install_afk(image);
+   }
+}
+
+fn install_call_idle(image: &Image<'static>) {
    match desktop::call_idle(image) {
       Ok(found) => {
          // SAFETY: runs before Discord's threads. The island only touches
@@ -63,7 +72,9 @@ pub fn install(image: &Image<'static>) {
       },
       Err(err) => log::warn!("call idle: {err}, DM calls still end when idle"),
    }
+}
 
+fn install_afk(image: &Image<'static>) {
    let found = match desktop::afk_timeout(image) {
       Ok(found) => found,
       Err(err) => {

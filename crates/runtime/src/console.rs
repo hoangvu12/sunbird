@@ -71,6 +71,20 @@ fn scrub(mut line: String) -> String {
    line
 }
 
+/// `text` scrubbed like a log line, or `None` while another thread holds the
+/// secrets, for a panic hook that must not wait on a lock its own thread may
+/// hold.
+#[must_use]
+pub fn try_scrub(text: &str) -> Option<String> {
+   let mut text = text.to_owned();
+   for secret in SECRETS.try_lock().ok()?.iter() {
+      if text.contains(secret.as_str()) {
+         text = text.replace(secret.as_str(), REDACTED);
+      }
+   }
+   Some(text)
+}
+
 /// Logs through `L` and keeps a copy of each line.
 pub struct Tee<L>(pub L);
 

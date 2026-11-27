@@ -230,7 +230,9 @@ pub fn install(image: &Image<'static>) {
    gpui::locate_svg(image);
    match desktop::member_row(image) {
       Ok(row) => {
-         match row.guild.filter(|_| crate::WINDOWS_CODE) {
+         let keep_guild = crate::WINDOWS_CODE
+            && !crate::switches::skip(crate::switches::Group::MembersGuild, "members guildId");
+         match row.guild.filter(|_| keep_guild) {
             Some(at) => GUILD_FROM_ID.store(at, Ordering::Release),
             None => log::warn!("desktop members: the row's guild did not decode, guildId is null"),
          }

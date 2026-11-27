@@ -41,8 +41,9 @@ static CONSTRUCTOR: extern "C" fn() = init;
 pub unsafe extern "system" fn DllMain(
    module: *mut std::ffi::c_void,
    reason: u32,
-   _reserved: *mut std::ffi::c_void,
+   reserved: *mut std::ffi::c_void,
 ) -> i32 {
+   const DLL_PROCESS_DETACH: u32 = 0;
    const DLL_PROCESS_ATTACH: u32 = 1;
 
    #[link(name = "kernel32")]
@@ -53,7 +54,14 @@ pub unsafe extern "system" fn DllMain(
    if reason == DLL_PROCESS_ATTACH {
       // SAFETY: `module` is the HINSTANCE handed to DllMain.
       unsafe { DisableThreadLibraryCalls(module) };
+      // First, so a crash while hooking is caught too.
+      #[cfg(target_arch = "x86_64")]
+      phoenix_runtime_desktop::crash::install(&home());
       desktop();
+   } else if reason == DLL_PROCESS_DETACH {
+      // A non-null `reserved` means the process is exiting.
+      #[cfg(target_arch = "x86_64")]
+      phoenix_runtime_desktop::crash::on_detach(!reserved.is_null());
    }
    1
 }
@@ -565,6 +573,13 @@ fn logging() {
                "[phoenix {}] {}",
                record.level(),
                record.args()
+            );
+            // `Tee` hands this the line already scrubbed of secret settings.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            phoenix_runtime_desktop::crash::mirror(
+               record.level(),
+               record.target(),
+               &record.args().to_string(),
             );
          }
       }

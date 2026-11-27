@@ -17,6 +17,8 @@ mod composer;
 mod context_menu;
 #[cfg(target_arch = "x86_64")]
 mod counts;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod crash;
 mod discord;
 mod double_click;
 mod emoji;
@@ -37,6 +39,7 @@ mod relative_time;
 mod restart;
 mod settings;
 mod staff;
+mod switches;
 mod trust;
 
 use std::{
@@ -173,44 +176,77 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
 pub fn prepare() -> Result<(), Error> {
+   use switches::{
+      Group,
+      skip,
+   };
+
+   switches::init();
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    open_access_gate(&image);
    settings::install(&image);
    #[cfg(windows)]
    restart::install(&image);
-   staff::prepare(&image);
-   if X86_CODE {
+   if !skip(Group::Staff, "staff") {
+      staff::prepare(&image);
+   }
+   if X86_CODE && !skip(Group::Modal, "modal") {
       modal::install(&image);
    }
-   let mark_read = WINDOWS_CODE.then(|| read_states::locate(&image));
+   let mark_read = (WINDOWS_CODE && !skip(Group::ReadStates, "read states"))
+      .then(|| read_states::locate(&image));
    context_menu::install(&image);
    // Before accessories hooks `MessageRow::render`, whose prologue the header
    // locators check.
    let header = X86_CODE.then(|| headers::locate(&image));
-   accessories::install(&image);
+   if !skip(Group::Accessories, "accessories") {
+      accessories::install(&image);
+   }
    if let Some(header) = header {
-      members::install(&image);
-      if WINDOWS_CODE {
+      if !skip(Group::Members, "members") {
+         members::install(&image);
+      }
+      if WINDOWS_CODE && !skip(Group::Rail, "rail") {
          rail::install(&image);
       }
-      headers::install(&image, header);
-      if WINDOWS_CODE {
+      if !skip(Group::Headers, "headers") {
+         headers::install(&image, header);
+      }
+      if WINDOWS_CODE && !skip(Group::Buttons, "buttons") {
          buttons::install(&image);
       }
-      icons::install(&image);
-      message::install(&image);
-      composer::install(&image);
+      if !skip(Group::Icons, "icons") {
+         icons::install(&image);
+      }
+      if !skip(Group::Message, "message") {
+         message::install(&image);
+      }
+      if !skip(Group::Composer, "composer") {
+         composer::install(&image);
+      }
       #[cfg(target_arch = "x86_64")]
-      counts::install(&image);
+      if !skip(Group::Counts, "counts") {
+         counts::install(&image);
+      }
    }
-   badges::install(&image);
-   emoji::install(&image);
+   if !skip(Group::Badges, "badges") {
+      badges::install(&image);
+   }
+   if !skip(Group::Emoji, "emoji") {
+      emoji::install(&image);
+   }
    if WINDOWS_CODE {
-      relative_time::install(&image);
-      trust::install(&image);
+      if !skip(Group::RelativeTime, "relative time") {
+         relative_time::install(&image);
+      }
+      if !skip(Group::Trust, "trust") {
+         trust::install(&image);
+      }
       call_idle::install(&image);
-      autocomplete::install(&image);
+      if !skip(Group::Autocomplete, "autocomplete") {
+         autocomplete::install(&image);
+      }
    }
    if let Some(mark_read) = mark_read {
       read_states::install(mark_read);
@@ -223,9 +259,13 @@ pub fn prepare() -> Result<(), Error> {
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
-      discord::install(&image);
-      gateway_send::install(&image);
-      accessories::install_optimistic_delete(&image);
+      if !skip(Group::Http, "http") {
+         discord::install(&image);
+         accessories::install_optimistic_delete(&image);
+      }
+      if !skip(Group::GatewaySend, "gateway send") {
+         gateway_send::install(&image);
+      }
    }
    // The index is tens of MB and nothing reads it after startup.
    phoenix_sigs::desktop::release_call_index();
@@ -245,6 +285,9 @@ pub fn open_gate_only() -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+   if switches::skip(switches::Group::Runtime, "the plugin runtime") {
+      return Err(Error::NotStarted);
+   }
    let prepared = PREPARED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)

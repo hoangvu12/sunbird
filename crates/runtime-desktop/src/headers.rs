@@ -144,6 +144,13 @@ pub fn locate(image: &Image<'static>) -> Result<Located, String> {
             .then_some(layout)
             .ok_or_else(|| "header text is only located on Windows".to_owned())
       })
+      .and_then(|layout| {
+         if crate::switches::off(crate::switches::Group::HeaderText) {
+            Err("SUNBIRD_DISABLE left out header-text".to_owned())
+         } else {
+            Ok(layout)
+         }
+      })
       .and_then(|layout| Ok((desktop::node_text(image, &header, &layout.style)?, layout)));
    let node_text = match text {
       Ok((text, layout)) => {

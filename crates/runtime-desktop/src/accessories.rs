@@ -292,6 +292,9 @@ pub fn install(image: &Image<'static>) {
 /// once per row from `MessageRow::render`) so message tints also recolor the
 /// rendered message body text natively via `config.row_colors` (`0xRRGGBBAA`).
 fn install_body_tint(image: &Image<'static>, render_row: usize) {
+   if crate::switches::skip(crate::switches::Group::BodyTint, "body tint") {
+      return;
+   }
    let body = match desktop::message_body(image, render_row) {
       Ok(body) => body,
       Err(err) => {

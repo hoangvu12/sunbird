@@ -184,6 +184,9 @@ pub fn install(image: &Image<'static>) {
       Ok(row) => log::warn!("desktop buttons: composer moves {:#x} bytes", row.div_size),
       Err(err) => log::warn!("desktop buttons: {err}, skipping the composer"),
    }
+   if crate::switches::skip(crate::switches::Group::Panel, "user panel buttons") {
+      return;
+   }
    match desktop::user_panel(image) {
       Ok(found) if found.args <= PAIR_ARGS => install_panel(image, &found),
       Ok(found) => log::warn!("desktop buttons: user panel pair takes {} args", found.args),
