@@ -1161,6 +1161,12 @@ pub fn force_redraw() {
    Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
 }
 
+/// Whether `Workspace::render_overlays` is hooked, so code can run with its
+/// `cx` on the next frame.
+pub fn overlay_hooked() -> bool {
+   ORIG_OVERLAY_RENDER.get().is_some()
+}
+
 // ---------------------------------------------------------------------------
 // Installation (`DllMain` / `crate::prepare`)
 // ---------------------------------------------------------------------------
@@ -1502,6 +1508,7 @@ unsafe extern "C" fn overlay_render_detour(
    };
    // SAFETY: always render Discord's own overlay stack first.
    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
+   crate::read_states::on_workspace_render(cx);
    if !MODAL_OPEN.load(Ordering::Acquire) {
       IN_SETTINGS.store(false, Ordering::Release);
       return out;

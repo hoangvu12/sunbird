@@ -31,6 +31,7 @@ mod message;
 mod modal;
 mod os;
 mod rail;
+mod read_states;
 mod relative_time;
 #[cfg(windows)]
 mod restart;
@@ -209,6 +210,7 @@ pub fn prepare() -> Result<(), Error> {
       trust::install(&image);
       call_idle::install(&image);
       autocomplete::install(&image);
+      read_states::install(&image);
    }
    #[cfg(target_os = "macos")]
    {

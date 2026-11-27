@@ -655,6 +655,17 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
+         report(
+            "mark guilds read",
+            desktop::mark_guilds_read(image).map(|found| {
+               format!(
+                  "{} (account {}, alloc {})",
+                  at(found.mark),
+                  at(found.account),
+                  at(found.alloc)
+               )
+            }),
+         );
       },
       // macOS Phoenix, the desktop client built for arm64.
       Machine::Aarch64 if macho && !image.find_bytes(MACOS_DESKTOP).is_empty() => {

@@ -1814,6 +1814,7 @@ pub fn desktop_patch_api<'js>(
    )?;
    api.set("commands", commands)?;
    api.set("tweaks", crate::js::tweaks::object(ctx, plugin)?)?;
+   crate::read_states::api(ctx, api)?;
    api.set("ui", desktop_ui_object(ctx, plugin)?)
 }
 
