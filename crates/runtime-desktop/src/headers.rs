@@ -59,6 +59,9 @@ const LEAF_WORDS: usize = 32;
 /// The box each header icon gets, in px. Plugins place the shape inside it
 /// with their SVG's viewBox.
 const ICON_SIZE: f32 = 24.0;
+/// The space between two decorations, Discord's 4 px header spacing step. The
+/// name keeps its own space before the first.
+const ITEM_GAP: f32 = 4.0;
 /// One detour per header builder.
 const SITES: usize = desktop::MAX_HEADER_BUILDERS;
 
@@ -223,6 +226,8 @@ fn resolver() -> &'static mpsc::Sender<u64> {
 enum Draw {
    Icon(&'static str, Option<u32>),
    Text(Span),
+   /// The space before a decoration that follows another.
+   Gap,
 }
 
 /// One header draw, logged each time it changes for a message so a live run
@@ -261,7 +266,7 @@ fn trace(message_id: u64, trace: Trace) {
 /// The message id at `frame`, and what the header decorations drew for its
 /// author, queueing what is unknown. Each decoration draws its icons, then
 /// its spans; its plain `text` only when it has neither, where icons stand in
-/// for text.
+/// for text. Decorations after the first start with a [`Draw::Gap`].
 fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Option<(u64, Trace, Vec<Draw>)> {
    let &slot = symbols.slots.get(site)?;
    // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
@@ -280,10 +285,9 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Option<(u64, Trace
       spans: 0,
       dropped: false,
    };
-   let draws = items
-      .unwrap_or_default()
-      .into_iter()
-      .flat_map(|item| {
+   let mut draws = Vec::new();
+   for item in items.unwrap_or_default() {
+      let parts = {
          let mut spans = item.spans;
          if spans.is_empty() && item.icons.is_empty() && !item.text.is_empty() {
             spans.push(Span {
@@ -299,13 +303,18 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Option<(u64, Trace
             .map(|(path, color)| Draw::Icon(path, color))
             .chain(spans.into_iter().map(Draw::Text))
             .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   trace.icons = draws
-      .iter()
-      .filter(|draw| matches!(draw, Draw::Icon(..)))
-      .count();
-   trace.spans = draws.len() - trace.icons;
+      };
+      if parts.is_empty() {
+         continue;
+      }
+      if !draws.is_empty() {
+         draws.push(Draw::Gap);
+      }
+      draws.extend(parts);
+   }
+   let count = |kind: fn(&Draw) -> bool| draws.iter().filter(|draw| kind(draw)).count();
+   trace.icons = count(|draw| matches!(draw, Draw::Icon(..)));
+   trace.spans = count(|draw| matches!(draw, Draw::Text(..)));
    Some((message_id, trace, draws))
 }
 
@@ -361,6 +370,22 @@ fn push_span(symbols: &Symbols, text: &TextSymbols, node: *mut c_void, span: &Sp
    }
 }
 
+/// Adds an empty node [`ITEM_GAP`] wide to `node`, returning `node`'s handle.
+fn push_gap(symbols: &Symbols, text: &TextSymbols, node: *mut c_void) -> *mut c_void {
+   // SAFETY: `node_new` takes nothing and returns a fresh handle.
+   let mut gap = unsafe { (text.node_new)() };
+   if gap.is_null() {
+      return node;
+   }
+   // SAFETY: as in `push_span`.
+   if let Some(style) = gpui::Style::from_raw(unsafe { (text.node_style)(&raw mut gap) }) {
+      style.length(style.at.size[0], gpui::gpui_px(ITEM_GAP));
+      style.float(style.at.flex_shrink, 0.0);
+   }
+   // SAFETY: `child_node` moves the node into `node`.
+   unsafe { (symbols.child_node)(node, gap) }
+}
+
 /// `child_node` adding the name wrapper, then the decorations' icons and text.
 /// The island hands it what the builder's frame slots are addressed from as
 /// `frame`.
@@ -386,7 +411,8 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       node = match (&draw, &symbols.text) {
          (Draw::Icon(path, color), _) => push_icon(symbols, node, path, *color),
          (Draw::Text(span), Some(text)) => push_span(symbols, text, node, span),
-         (Draw::Text(_), None) => node,
+         (Draw::Gap, Some(text)) => push_gap(symbols, text, node),
+         (Draw::Text(_) | Draw::Gap, None) => node,
       };
       if node.is_null() {
          seen.dropped = true;
