@@ -1019,6 +1019,9 @@ declare namespace Phoenix {
     /// Relative times ("3 hours ago", "in 2 days", `<t:..:R>`) round down instead of to the
     /// nearest unit, so 1 hour 50 minutes reads "an hour ago".
     readonly dontRoundTimestamps?: Tweak;
+    /// Discord stops ending a DM or group call after three minutes alone in it, and stops moving
+    /// an idle user to the server's AFK channel or disconnecting them for it.
+    readonly disableCallIdle?: Tweak;
   }
 
   interface Bridge {

@@ -21,7 +21,10 @@ use rquickjs::{
    function::Opt,
 };
 
-use crate::relative_time;
+use crate::{
+   call_idle,
+   relative_time,
+};
 
 struct Tweak {
    /// The handle's name under `phoenix.tweaks`.
@@ -32,11 +35,18 @@ struct Tweak {
    apply:     fn(&[serde_json::Value]),
 }
 
-const TWEAKS: &[Tweak] = &[Tweak {
-   name:      "dontRoundTimestamps",
-   available: relative_time::available,
-   apply:     |held| relative_time::floor(!held.is_empty()),
-}];
+const TWEAKS: &[Tweak] = &[
+   Tweak {
+      name:      "dontRoundTimestamps",
+      available: relative_time::available,
+      apply:     |held| relative_time::floor(!held.is_empty()),
+   },
+   Tweak {
+      name:      "disableCallIdle",
+      available: call_idle::available,
+      apply:     |held| call_idle::keep(!held.is_empty()),
+   },
+];
 
 /// An `enable` not yet removed.
 struct Hold {

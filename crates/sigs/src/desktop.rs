@@ -4652,6 +4652,15 @@ mod tests {
    }
 }
 
+mod voice;
+
+pub use voice::{
+   AfkTimeout,
+   CallIdle,
+   afk_timeout,
+   call_idle,
+};
+
 mod relative_time;
 
 pub use relative_time::{
