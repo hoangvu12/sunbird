@@ -310,6 +310,20 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                .map(|rail| format!("{} (home call {})", at(rail.func), at(rail.home))),
          );
          report(
+            "rail list",
+            desktop::rail_list(image).map(|list| {
+               format!(
+                  "handle +{:#x}, row_at {} (tag +{:#x} none {}), invalidate {} (borrow +{:#x})",
+                  list.handle,
+                  at(list.row_at),
+                  list.row_tag,
+                  list.row_none,
+                  at(list.invalidate),
+                  list.borrow
+               )
+            }),
+         );
+         report(
             "press listener",
             layouts
                .as_ref()
