@@ -335,6 +335,104 @@ pub fn install(image: &Image<'static>) {
    let _ = ITEM_SYMS.set(items);
    install_message(image, &menu);
    install_builders(image);
+   install_search(image, &menu);
+}
+
+/// The search result menu's builder and where its `&Message` keeps the ids.
+struct SearchSymbols {
+   orig:    BuildMenuFn,
+   id:      usize,
+   channel: usize,
+}
+
+static SEARCH_SYMS: OnceLock<SearchSymbols> = OnceLock::new();
+
+/// Hooks the search result menu, which gets the message items too. Its
+/// message is the one `MessageContextMenu` reads, so their channel offsets
+/// must agree.
+fn install_search(image: &Image<'static>, message: &desktop::MessageContextMenu) {
+   let search = match desktop::search_message_menu(image) {
+      Ok(search) if search.channel == message.channel_id_offset => search,
+      Ok(search) => {
+         log::warn!(
+            "desktop search menu: channel +{:#x}, MessageContextMenu +{:#x}, skipping",
+            search.channel,
+            message.channel_id_offset
+         );
+         return;
+      },
+      Err(err) => {
+         log::warn!("desktop search menu: {err}, skipping");
+         return;
+      },
+   };
+   let builder = search.builder;
+   // SAFETY: runs from `prepare` before Discord threads execute; the detour
+   // forwards the builder's four register and four stack arguments.
+   match unsafe {
+      image.hook_entry(
+         builder.build_fn,
+         builder.prologue.pattern,
+         builder.prologue.len,
+         search_menu_detour as *const () as usize,
+      )
+   } {
+      Ok(trampoline) => {
+         let _ = SEARCH_SYMS.set(SearchSymbols {
+            // SAFETY: the trampoline runs the builder's displaced entry.
+            orig:    unsafe { std::mem::transmute::<usize, BuildMenuFn>(trampoline) },
+            id:      search.id,
+            channel: search.channel,
+         });
+         log::info!(
+            "desktop search menu: hooked @ {:#x} (id +{:#x}, ch +{:#x})",
+            builder.build_fn,
+            search.id,
+            search.channel
+         );
+      },
+      Err(err) => log::warn!("desktop search menu: hook failed: {err}"),
+   }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn search_menu_detour(
+   sret: *mut RawMenuVec,
+   message: *const c_void,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut RawMenuVec {
+   let Some(syms) = SEARCH_SYMS.get() else {
+      return sret;
+   };
+   let target = (active(MenuKind::Message) && !message.is_null()).then(|| {
+      // SAFETY: the builder's `&Message`, with the ids at offsets `sigs`
+      // decoded from its Copy Message ID item.
+      unsafe {
+         let bytes = message.cast::<u8>();
+         let id = bytes.add(syms.id).cast::<u64>().read_unaligned();
+         let channel = bytes.add(syms.channel).cast::<u64>().read_unaligned();
+         remember_message(bytes, id);
+         MenuTarget::Message {
+            message: id,
+            channel,
+         }
+      }
+   });
+   // SAFETY: forwards all arguments verbatim to the original builder.
+   let out = unsafe { (syms.orig)(sret, message, a2, a3, s0, s1, s2, s3) };
+   if let Some(target @ MenuTarget::Message { message: id, .. }) = target
+      && id != 0
+      && !sret.is_null()
+      && let Some(items) = ITEM_SYMS.get()
+   {
+      let _ = std::panic::catch_unwind(|| append_plugin_actions(items, sret, target));
+   }
+   out
 }
 
 fn install_message(image: &Image<'static>, menu: &desktop::MessageContextMenu) {

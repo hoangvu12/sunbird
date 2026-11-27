@@ -1433,7 +1433,8 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string; guildId?: string | null; channelId?: string | null }): Rendered;
     }): Remover;
-    /// A row in the message long-press menu, above Delete. The menu closes on press.
+    /// A row in the message long-press menu, above Delete. The menu closes on press. On desktop
+    /// it also ends the menu of a message in search results.
     addMessageAction(options: {
       label: string;
       icon?: Icon;

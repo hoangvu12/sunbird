@@ -230,3 +230,126 @@ pub fn role_context_menu(image: &Image<'_>) -> Found<MenuBuilder> {
    }
    Ok(found)
 }
+
+/// A search result's menu, and where its message keeps the ids.
+#[derive(Clone, Copy)]
+pub struct SearchMenu {
+   pub builder: MenuBuilder,
+   /// `[message+id]` is the message id, `[message+channel]` its channel.
+   pub id:      usize,
+   pub channel: usize,
+}
+
+/// How many register copies [`loaded_from`] follows back to a load.
+const MAX_COPIES: usize = 4;
+
+/// `fn message_search(sret, message: &Message, ..)` in the search crate's
+/// `nav/menus/message_search.rs`, the menu of a search result, which does not
+/// go through [`super::message_context_menu`]: the one builder with Copy
+/// Author ID.
+///
+/// Copy Message ID's item is built with the message id, which the builder
+/// loads from its message argument; the channel id is the field after it.
+pub fn search_message_menu(image: &Image<'_>) -> Found<SearchMenu> {
+   const WHAT: &str = "search message menu";
+   let func = loading_all(image, WHAT, &[b"Copy Author ID", b"Copy Message ID"])?;
+   let builder = entry(image, func, WHAT)?;
+   let abi = Abi::of(image);
+   let code = function_code(image, func, WHAT)?;
+   let lines = x86::disasm(code, func, usize::MAX);
+   let labels = image.find_bytes(b"Copy Message ID");
+   let label = lines
+      .iter()
+      .position(|line| {
+         line.text.starts_with("lea ") && line.target.is_some_and(|at| labels.contains(&at))
+      })
+      .ok_or("search message menu Copy Message ID not decoded")?;
+   // The label's lookup, then the item's constructor taking the id.
+   let calls = (label..lines.len())
+      .filter(|&at| lines[at].text.starts_with("call "))
+      .take(2)
+      .collect::<Vec<_>>();
+   let [lookup, ctor] = calls[..] else {
+      return Err("search message menu Copy Message ID item not decoded".to_owned());
+   };
+   let id_arg = format!("mov {},", name(abi.arg(2)));
+   let passed = (lookup..ctor)
+      .rev()
+      .find_map(|at| lines[at].text.strip_prefix(&id_arg))
+      .ok_or("search message menu message id argument not decoded")?;
+   let (load, base, id) = loaded_from(&lines, ctor, passed, abi)
+      .ok_or("search message menu message id load not decoded")?;
+   let message = name(abi.arg(1));
+   match last_write(&lines, load, &base, abi) {
+      Some((_, source)) if source == message => {},
+      _ => return Err("search message menu reads its id from something else".to_owned()),
+   }
+   let channel = id + 8;
+   let reads_channel = lines.iter().any(|line| {
+      line
+         .text
+         .strip_prefix("mov ")
+         .and_then(|text| text.split_once(','))
+         .and_then(|(_, operand)| super::slot_of(operand, &base))
+         == Some(channel)
+   });
+   if !reads_channel {
+      return Err("search message menu does not read the channel after the id".to_owned());
+   }
+   Ok(SearchMenu {
+      builder,
+      id,
+      channel,
+   })
+}
+
+/// The last line before `before` writing `register` whole, and what it moves.
+///
+/// Only a plain `mov register,source` with no call clobbering a volatile
+/// `register` after it counts. Straight-line order, as the builder's argument
+/// loads come before any branch.
+fn last_write<'a>(
+   lines: &'a [x86::Line],
+   before: usize,
+   register: &str,
+   abi: Abi,
+) -> Option<(usize, &'a str)> {
+   let volatile = abi.volatile().iter().any(|&reg| name(reg) == register);
+   for at in (0..before).rev() {
+      let text = lines[at].text.as_str();
+      if volatile && text.starts_with("call ") {
+         return None;
+      }
+      let (mnemonic, operands) = text.split_once(' ').unwrap_or((text, ""));
+      let (dest, source) = operands.split_once(',').unwrap_or((operands, ""));
+      if dest == register {
+         return (mnemonic == "mov").then_some((at, source));
+      }
+   }
+   None
+}
+
+/// Where the `[base+disp]` `register` holds at `before` was loaded, through
+/// register copies: the load's line, `base` and `disp`.
+fn loaded_from(
+   lines: &[x86::Line],
+   before: usize,
+   register: &str,
+   abi: Abi,
+) -> Option<(usize, String, usize)> {
+   let mut register = register.to_owned();
+   let mut before = before;
+   for _ in 0..MAX_COPIES {
+      let (at, source) = last_write(lines, before, &register, abi)?;
+      if let Some(inner) = source.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+         let (base, _) = inner.split_once('+')?;
+         return Some((at, base.to_owned(), super::slot_of(source, base)?));
+      }
+      if !source.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+         return None;
+      }
+      register = source.to_owned();
+      before = at;
+   }
+   None
+}
