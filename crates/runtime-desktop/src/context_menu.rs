@@ -429,8 +429,10 @@ pub fn install(image: &Image<'static>) {
          menu.layout,
       );
    }
-   install_builders(image);
-   install_search(image, &menu);
+   if crate::WINDOWS_CODE {
+      install_builders(image);
+      install_search(image, &menu);
+   }
 }
 
 /// The search result menu's builder and where its `&Message` keeps the ids.

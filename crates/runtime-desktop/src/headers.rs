@@ -136,6 +136,11 @@ pub fn locate(image: &Image<'static>) -> Result<Located, String> {
       .then(gpui::layout)
       .flatten()
       .ok_or_else(|| "no GPUI layout".to_owned())
+      .and_then(|layout| {
+         crate::WINDOWS_CODE
+            .then_some(layout)
+            .ok_or_else(|| "header text is only located on Windows".to_owned())
+      })
       .and_then(|layout| Ok((desktop::node_text(image, &header, &layout.style)?, layout)));
    let node_text = match text {
       Ok((text, layout)) => {

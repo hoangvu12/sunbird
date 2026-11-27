@@ -127,6 +127,12 @@ struct DialogAnswer {
 /// what they locate stays off.
 pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os = "macos")));
 
+/// Whether Discord is the Windows build, the only one the locators behind the
+/// rail and toolbar buttons, the user, server, channel, role and search menus,
+/// header text, member guilds and `phoenix.tweaks` were checked against. On
+/// Linux they stay off.
+pub(crate) const WINDOWS_CODE: bool = cfg!(all(windows, target_arch = "x86_64"));
+
 /// Hooks `target` with `detour` past the prologue `pick` chooses, and returns
 /// the trampoline as `F`, or logs the error after `what`.
 ///
@@ -183,9 +189,13 @@ pub fn prepare() -> Result<(), Error> {
    accessories::install(&image);
    if let Some(header) = header {
       members::install(&image);
-      rail::install(&image);
+      if WINDOWS_CODE {
+         rail::install(&image);
+      }
       headers::install(&image, header);
-      buttons::install(&image);
+      if WINDOWS_CODE {
+         buttons::install(&image);
+      }
       icons::install(&image);
       message::install(&image);
       composer::install(&image);
@@ -194,7 +204,7 @@ pub fn prepare() -> Result<(), Error> {
    }
    badges::install(&image);
    emoji::install(&image);
-   if X86_CODE {
+   if WINDOWS_CODE {
       relative_time::install(&image);
       trust::install(&image);
       call_idle::install(&image);
