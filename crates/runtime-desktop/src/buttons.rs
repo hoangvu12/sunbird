@@ -395,9 +395,16 @@ fn push_buttons(mut row: RawDiv, buttons: Vec<Drawn>) -> RawDiv {
          BtnVariant::Secondary
       };
       let id = format!("sunbird-button-{}", button.id);
+      // The panel shares its row with the account name, which a full label
+      // pushes out of view.
+      let label = if button.bar == Bar::Panel {
+         rail::acronym(&button.label)
+      } else {
+         button.label
+      };
       if let Some(raw) = gpui::build_raw_button(
          &id,
-         &button.label,
+         &label,
          variant,
          BtnSize::Small,
          &raw const BUTTON_VTBL,

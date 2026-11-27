@@ -955,6 +955,7 @@ pub fn install(image: &Image<'static>) {
       },
    };
    WINDOW_VAL_OFFSET.store(found.window_validation_offset, Ordering::Release);
+   crate::rail::share_press(&found.dismiss);
    // SAFETY: resolved and shape-checked against `Discord.exe` by `sigs`.
    let _ = DISMISS_SYM.set(unsafe {
       DismissSymbols {

@@ -170,12 +170,24 @@ pub fn install(image: &Image<'static>) {
 }
 
 /// Resolves the press listener [`listen`] pushes, once.
+///
+/// The locator checks `Workspace::render_overlays`'s prologue, which
+/// [`crate::modal`] hooks, so after that hook only [`share_press`] can fill it.
 pub fn install_press(image: &Image<'_>) -> Result<(), String> {
    if PRESS.get().is_some() {
       return Ok(());
    }
    let layout = gpui::layout().ok_or("no GPUI layout")?;
    let press = desktop::press_listener(image, &layout.div)?;
+   share_press(&press);
+   Ok(())
+}
+
+/// Takes the listener [`desktop::modal`] decoded before its hook.
+pub fn share_press(press: &desktop::Dismiss) {
+   let Some(layout) = gpui::layout() else {
+      return;
+   };
    // SAFETY: shape-checked by `sigs`: Discord's own listener push and
    // `Hitbox::is_hovered`.
    let _ = PRESS.set(unsafe {
@@ -187,7 +199,6 @@ pub fn install_press(image: &Image<'_>) -> Result<(), String> {
          propagate_event:      press.propagate_event,
       }
    });
-   Ok(())
 }
 
 /// Whether [`listen`] can make elements take presses.
@@ -355,7 +366,7 @@ fn badge_pill(text: &str) -> Option<RawDiv> {
 
 /// What the slot shows without an icon: the tooltip's initials, as Discord
 /// labels guilds without one.
-fn acronym(tooltip: &str) -> String {
+pub fn acronym(tooltip: &str) -> String {
    let initials = tooltip
       .split_whitespace()
       .filter_map(|word| word.chars().next())
