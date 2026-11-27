@@ -1402,6 +1402,9 @@ declare namespace Phoenix {
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// In the user panel at the bottom left, left of mute and deafen. `label` shows only where
+    /// the icon cannot be drawn. Desktop only, absent on mobile and on runtimes from before it.
+    addUserPanelButton?(options: ButtonOptions): ButtonRemover;
     /// A square button in the server rail under Home, in `priority` order. Desktop only: on
     /// mobile it draws nothing and the remover does nothing. Absent on runtimes from before it.
     addServerRailButton?(options: RailButtonOptions): RailButtonRemover;

@@ -491,6 +491,18 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
+         report(
+            "user panel",
+            desktop::user_panel(image).map(|found| {
+               format!(
+                  "{} (pair call {} to {}, {} args)",
+                  at(found.panel),
+                  at(found.site),
+                  at(found.pair),
+                  found.args
+               )
+            }),
+         );
       },
       Machine::Aarch64 if macho && image.file_name() == macos::EXECUTABLE => {
          report("access gate", macos::access_gate(image).map(at));

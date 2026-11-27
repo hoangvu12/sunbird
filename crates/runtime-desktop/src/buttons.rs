@@ -1,5 +1,6 @@
-//! Plugin buttons in the chat header's toolbar (`phoenix.ui.addHeaderButton`)
-//! and the composer (`phoenix.ui.addComposerButton`) on Desktop Phoenix.
+//! Plugin buttons in the chat header's toolbar (`phoenix.ui.addHeaderButton`),
+//! the composer (`phoenix.ui.addComposerButton`) and the user panel
+//! (`phoenix.ui.addUserPanelButton`) on Desktop Phoenix.
 //!
 //! Both rows are `Div`s built through one `when` wrapper per button, found by
 //! [`desktop::header_toolbar`] and [`desktop::composer_buttons`]. The call of
@@ -11,9 +12,13 @@
 //! taking presses through [`rail::listen`]. Without one it is a Mana button
 //! with its label, a tinted one, a toggle that is on, drawing as primary.
 //!
+//! The user panel's mute and deafen buttons come back from one call as two
+//! `AnyElement`s, found by [`desktop::user_panel`]; its detour swaps the mute
+//! button for a row of the plugin buttons followed by the mute button.
+//!
 //! The header render keeps its `Option<ChannelId>` in its frame, which the
-//! header call's island stores for the detour; the composer's buttons get the
-//! channel the header last drew.
+//! header call's island stores for the detour; the composer's and the panel's
+//! buttons get the channel the header last drew.
 
 use std::{
    ffi::c_void,
@@ -47,6 +52,7 @@ use crate::{
       self,
       BtnSize,
       BtnVariant,
+      RawAnyElement,
       RawDiv,
       RcFnVtbl,
    },
@@ -56,12 +62,27 @@ use crate::{
 
 /// `row.when(cond, |row| row.child(button))`, `(sret, row, cond, &env)`.
 type WrapperFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u8, *const c_void) -> *mut c_void;
+/// The user panel's `(sret, ..) -> [AnyElement; 2]`, with as many integer
+/// arguments as the detour forwards. Win64 callees ignore extra ones.
+type PairFn = unsafe extern "C" fn(
+   *mut RawAnyElement,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut RawAnyElement;
+/// The integer arguments [`PairFn`] forwards, the return pointer included.
+const PAIR_ARGS: usize = 8;
 
 /// The row a button joins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar {
    Header,
    Composer,
+   Panel,
 }
 
 /// What the detours draw for one registered button.
@@ -79,6 +100,8 @@ pub struct Drawn {
 /// Discord's toolbar and composer icons: 24 px in a 32 px hit area.
 const ICON_PX: f32 = 24.0;
 const SLOT_PX: f32 = 32.0;
+/// The user panel's microphone and headphones: 20 px in a 32 px hit area.
+const PANEL_ICON_PX: f32 = 20.0;
 /// Discord's dark theme interactive icon color.
 const ICON_COLOR: u32 = 0xFFB5_BAC1;
 const ALIGN_CENTER: u8 = 4;
@@ -87,6 +110,7 @@ const JUSTIFY_CENTER: u8 = 4;
 static BUTTONS: RwLock<Vec<Drawn>> = RwLock::new(Vec::new());
 static ORIG_HEADER: OnceLock<WrapperFn> = OnceLock::new();
 static ORIG_COMPOSER: OnceLock<WrapperFn> = OnceLock::new();
+static ORIG_PANEL: OnceLock<PairFn> = OnceLock::new();
 /// The `Div` size both rows move, checked against the decoded layout.
 static DIV_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The header render's frame, stored by the header call's island.
@@ -159,6 +183,32 @@ pub fn install(image: &Image<'static>) {
       },
       Ok(row) => log::warn!("desktop buttons: composer moves {:#x} bytes", row.div_size),
       Err(err) => log::warn!("desktop buttons: {err}, skipping the composer"),
+   }
+   match desktop::user_panel(image) {
+      Ok(found) if found.args <= PAIR_ARGS => install_panel(image, &found),
+      Ok(found) => log::warn!("desktop buttons: user panel pair takes {} args", found.args),
+      Err(err) => log::warn!("desktop buttons: {err}, skipping the user panel"),
+   }
+}
+
+fn install_panel(image: &Image<'static>, found: &desktop::UserPanel) {
+   // SAFETY: the pair builder, `(sret, ..) -> [AnyElement; 2]` with at most
+   // `PAIR_ARGS` integer arguments, stored before any call can reach the
+   // detour.
+   let _ = ORIG_PANEL.set(unsafe { std::mem::transmute::<usize, PairFn>(found.pair) });
+   // SAFETY: runs from `prepare` before Discord threads execute; the detour
+   // forwards every argument the call passes.
+   match unsafe { image.hook_call(found.site, &[], panel_detour as *const () as usize) } {
+      Ok(target) if target == found.pair => {
+         log::info!("desktop buttons: hooked the user panel @ {:#x}", found.site);
+      },
+      Ok(target) => {
+         log::warn!(
+            "desktop buttons: user panel {:#x} called {target:#x}",
+            found.site
+         );
+      },
+      Err(err) => log::warn!("desktop buttons: user panel hook failed: {err}"),
    }
 }
 
@@ -263,19 +313,63 @@ unsafe extern "C" fn composer_detour(
    out
 }
 
+unsafe extern "C" fn panel_detour(
+   sret: *mut RawAnyElement,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> *mut RawAnyElement {
+   let Some(orig) = ORIG_PANEL.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards the call's own arguments; past the ones it passes, the
+   // stacked words are the caller's frame, which the builder never reads.
+   let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7) };
+   let _ = std::panic::catch_unwind(|| prepend_panel(out));
+   out
+}
+
+/// Replaces the pair's mute button with a row of the plugin buttons and it.
+fn prepend_panel(pair: *mut RawAnyElement) {
+   let buttons = registered(Bar::Panel);
+   if pair.is_null() || buttons.is_empty() || !gpui::supports_push_any() {
+      return;
+   }
+   let Some(mut row) = gpui::h_row(0.0, false) else {
+      return;
+   };
+   gpui::style_div(&mut row, |s| s.float(s.at.flex_shrink, 0.0));
+   row = push_buttons(row, buttons);
+   // SAFETY: `pair` holds the two `AnyElement`s the builder just returned;
+   // the mute button moves into `row`, and `row` takes its place below.
+   let mut mute = unsafe { pair.read() };
+   if gpui::push_any(&mut row, &mut mute) {
+      gpui::write_any(row, pair);
+   }
+}
+
+/// The buttons registered for `bar`, highest priority first.
+fn registered(bar: Bar) -> Vec<Drawn> {
+   BUTTONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|button| button.bar == bar)
+      .cloned()
+      .collect()
+}
+
 /// Adds the buttons registered for `bar` to the row the wrapper returned.
 fn append(bar: Bar, div: *mut c_void) {
    let size = DIV_SIZE.load(Ordering::Relaxed);
    if div.is_null() || size == 0 || size > layout::DIV_CAP {
       return;
    }
-   let buttons = BUTTONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .filter(|button| button.bar == bar)
-      .cloned()
-      .collect::<Vec<_>>();
+   let buttons = registered(bar);
    if buttons.is_empty() {
       return;
    }
@@ -283,6 +377,13 @@ fn append(bar: Bar, div: *mut c_void) {
    // SAFETY: `div` is the `Div` of `size` bytes the wrapper just wrote, moved
    // out here and back below.
    unsafe { ptr::copy_nonoverlapping(div.cast::<u8>(), row.as_mut_ptr(), size) };
+   row = push_buttons(row, buttons);
+   // SAFETY: writes the row back where the wrapper returned it.
+   unsafe { ptr::copy_nonoverlapping(row.as_mut_ptr(), div.cast::<u8>(), size) };
+}
+
+/// `row` with `buttons` added.
+fn push_buttons(mut row: RawDiv, buttons: Vec<Drawn>) -> RawDiv {
    for button in buttons {
       if let Some(slot) = icon_slot(&button) {
          row = gpui::push_div(row, slot);
@@ -305,8 +406,7 @@ fn append(bar: Bar, div: *mut c_void) {
          row = gpui::push_raw_button(row, raw);
       }
    }
-   // SAFETY: writes the row back where the wrapper returned it.
-   unsafe { ptr::copy_nonoverlapping(row.as_mut_ptr(), div.cast::<u8>(), size) };
+   row
 }
 
 /// The button's icon centered in a hit area taking presses, or nothing when
@@ -317,7 +417,12 @@ fn icon_slot(button: &Drawn) -> Option<RawDiv> {
       return None;
    }
    let color = gpui::argb_to_hsla(button.tint.unwrap_or(ICON_COLOR));
-   let mut icon = gpui::svg_element(path, ICON_PX, color)?;
+   let px = if button.bar == Bar::Panel {
+      PANEL_ICON_PX
+   } else {
+      ICON_PX
+   };
+   let mut icon = gpui::svg_element(path, px, color)?;
    let mut slot = gpui::h_row(0.0, false)?;
    gpui::style_div(&mut slot, |s| {
       s.lengths(&s.at.size, gpui::gpui_px(SLOT_PX));

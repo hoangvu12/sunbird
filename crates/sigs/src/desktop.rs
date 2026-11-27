@@ -4661,3 +4661,10 @@ pub use buttons::{
    composer_buttons,
    header_toolbar,
 };
+
+mod panel;
+
+pub use panel::{
+   UserPanel,
+   user_panel,
+};
