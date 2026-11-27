@@ -183,6 +183,7 @@ pub fn prepare() -> Result<(), Error> {
    if X86_CODE {
       modal::install(&image);
    }
+   let mark_read = WINDOWS_CODE.then(|| read_states::locate(&image));
    context_menu::install(&image);
    // Before accessories hooks `MessageRow::render`, whose prologue the header
    // locators check.
@@ -210,7 +211,9 @@ pub fn prepare() -> Result<(), Error> {
       trust::install(&image);
       call_idle::install(&image);
       autocomplete::install(&image);
-      read_states::install(&image);
+   }
+   if let Some(mark_read) = mark_read {
+      read_states::install(mark_read);
    }
    #[cfg(target_os = "macos")]
    {

@@ -79,12 +79,18 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 const ALIGN: usize = align_of::<u64>();
 
-pub fn install(image: &Image<'static>) {
+/// Decodes Mark As Read from the guild menu builder, which
+/// [`crate::context_menu`] then hooks, so this runs before it.
+pub fn locate(image: &Image<'_>) -> phoenix_sigs::Found<desktop::MarkGuildsRead> {
+   desktop::mark_guilds_read(image)
+}
+
+pub fn install(located: phoenix_sigs::Found<desktop::MarkGuildsRead>) {
    if !modal::overlay_hooked() {
       log::warn!("read states: Workspace::render_overlays isn't hooked, markGuildsRead stays off");
       return;
    }
-   let found = match desktop::mark_guilds_read(image) {
+   let found = match located {
       Ok(found) => found,
       Err(err) => {
          log::warn!("read states: {err}, markGuildsRead stays off");
