@@ -2970,9 +2970,11 @@ pub fn staff(image: &Image<'_>) -> Found<StaffField> {
 mod menus;
 pub use menus::{
    MenuBuilder,
+   SearchMenu,
    channel_context_menu,
    guild_context_menu,
    role_context_menu,
+   search_message_menu,
    user_context_menu,
 };
 
@@ -4684,4 +4686,11 @@ pub use trust::{
    Check,
    suspicious_download,
    trusted_domain,
+};
+
+mod panel;
+
+pub use panel::{
+   UserPanel,
+   user_panel,
 };

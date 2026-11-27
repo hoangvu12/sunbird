@@ -1425,6 +1425,9 @@ declare namespace Phoenix {
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// In the user panel at the bottom left, left of mute and deafen. `label` shows only where
+    /// the icon cannot be drawn. Desktop only, absent on mobile and on runtimes from before it.
+    addUserPanelButton?(options: ButtonOptions): ButtonRemover;
     /// A square button in the server rail under Home, in `priority` order. Desktop only: on
     /// mobile it draws nothing and the remover does nothing. Absent on runtimes from before it.
     addServerRailButton?(options: RailButtonOptions): RailButtonRemover;
@@ -1453,7 +1456,8 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string; guildId?: string | null; channelId?: string | null }): Rendered;
     }): Remover;
-    /// A row in the message long-press menu, above Delete. The menu closes on press.
+    /// A row in the message long-press menu, above Delete. The menu closes on press. On desktop
+    /// it also ends the menu of a message in search results.
     addMessageAction(options: {
       label: string;
       icon?: Icon;

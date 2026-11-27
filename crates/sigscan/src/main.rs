@@ -354,6 +354,17 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             report(name, found.map(|menu| at(menu.build_fn)));
          }
          report(
+            "search message menu",
+            desktop::search_message_menu(image).map(|menu| {
+               format!(
+                  "{} (id +{:#x}, ch +{:#x})",
+                  at(menu.builder.build_fn),
+                  menu.id,
+                  menu.channel
+               )
+            }),
+         );
+         report(
             "native modal",
             gpui
                .as_ref()
@@ -535,6 +546,18 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          report(
             "suspicious download",
             desktop::suspicious_download(image).map(check),
+         );
+         report(
+            "user panel",
+            desktop::user_panel(image).map(|found| {
+               format!(
+                  "{} (pair call {} to {}, {} args)",
+                  at(found.panel),
+                  at(found.site),
+                  at(found.pair),
+                  found.args
+               )
+            }),
          );
       },
       Machine::Aarch64 if macho && image.file_name() == macos::EXECUTABLE => {

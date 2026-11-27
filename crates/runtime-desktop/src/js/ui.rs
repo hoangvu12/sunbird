@@ -131,7 +131,8 @@ impl DesktopAction<'_> {
    }
 }
 
-/// A `phoenix.ui.addHeaderButton` or `addComposerButton` registration.
+/// A `phoenix.ui.addHeaderButton`, `addComposerButton` or `addUserPanelButton`
+/// registration.
 #[derive(Clone)]
 pub struct DesktopButton<'js> {
    pub id:       u64,
@@ -168,10 +169,12 @@ const fn button_api(bar: Bar) -> &'static str {
    match bar {
       Bar::Header => "addHeaderButton",
       Bar::Composer => "addComposerButton",
+      Bar::Panel => "addUserPanelButton",
    }
 }
 
-/// `addHeaderButton` and `addComposerButton`, which differ only in the row.
+/// `addHeaderButton`, `addComposerButton` and `addUserPanelButton`, which
+/// differ only in the row.
 fn add_button<'js>(
    ctx: &Ctx<'js>,
    bar: Bar,
@@ -251,7 +254,7 @@ fn add_button<'js>(
 }
 
 fn add_buttons<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
-   for bar in [Bar::Header, Bar::Composer] {
+   for bar in [Bar::Header, Bar::Composer, Bar::Panel] {
       let owner = plugin.to_owned();
       ui.set(
          button_api(bar),
@@ -289,7 +292,7 @@ fn button_context<'js>(ctx: &Ctx<'js>, channel: Option<u64>) -> rquickjs::Result
    Ok(arg)
 }
 
-/// Runs a header or composer button's `onPress(ctx)`.
+/// Runs a header, composer or user panel button's `onPress(ctx)`.
 pub fn press_button(engine: &Engine, id: u64, channel: Option<u64>) {
    engine.with(|ctx| {
       let Some((plugin, bar, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
