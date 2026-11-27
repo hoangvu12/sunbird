@@ -16,6 +16,7 @@ use std::{
    ffi::c_void,
    sync::{
       LazyLock,
+      Mutex,
       OnceLock,
       RwLock,
       mpsc,
@@ -224,22 +225,62 @@ enum Draw {
    Text(Span),
 }
 
-/// What the header decorations drew for the author of the message at
-/// `frame`, queueing what is unknown. Each decoration draws its icons, then
+/// One header draw, logged each time it changes for a message so a live run
+/// shows where a decoration stops: the author lookup, the plugin render, or
+/// the nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Trace {
+   site:    usize,
+   author:  Option<Target>,
+   /// Decorations drawn for the author, `None` while pending or empty.
+   items:   Option<usize>,
+   icons:   usize,
+   spans:   usize,
+   /// Whether a push returned no node, which ends the draw.
+   dropped: bool,
+}
+
+static TRACES: LazyLock<Mutex<HashMap<u64, Trace>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Messages traced before tracing stops, which a channel's worth covers.
+const MAX_TRACED: usize = 64;
+
+fn trace(message_id: u64, trace: Trace) {
+   let Ok(mut traces) = TRACES.lock() else {
+      return;
+   };
+   if traces.get(&message_id) == Some(&trace)
+      || (traces.len() >= MAX_TRACED && !traces.contains_key(&message_id))
+   {
+      return;
+   }
+   traces.insert(message_id, trace);
+   drop(traces);
+   log::info!("desktop headers: message {message_id} {trace:?}");
+}
+
+/// The message id at `frame`, and what the header decorations drew for its
+/// author, queueing what is unknown. Each decoration draws its icons, then
 /// its spans; its plain `text` only when it has neither, where icons stand in
 /// for text.
-fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<Draw> {
-   let Some(&slot) = symbols.slots.get(site) else {
-      return Vec::new();
-   };
+fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Option<(u64, Trace, Vec<Draw>)> {
+   let &slot = symbols.slots.get(site)?;
    // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
    let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
    if message_id < MIN_SNOWFLAKE {
-      return Vec::new();
+      return None;
    }
    let text = symbols.text.is_some();
-   author_of(message_id)
-      .and_then(|target| HEADERS.lookup(target))
+   let author = author_of(message_id);
+   let items = author.and_then(|target| HEADERS.lookup(target));
+   let mut trace = Trace {
+      site,
+      author,
+      items: items.as_ref().map(Vec::len),
+      icons: 0,
+      spans: 0,
+      dropped: false,
+   };
+   let draws = items
       .unwrap_or_default()
       .into_iter()
       .flat_map(|item| {
@@ -259,7 +300,13 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<Draw> {
             .chain(spans.into_iter().map(Draw::Text))
             .collect::<Vec<_>>()
       })
-      .collect()
+      .collect::<Vec<_>>();
+   trace.icons = draws
+      .iter()
+      .filter(|draw| matches!(draw, Draw::Icon(..)))
+      .count();
+   trace.spans = draws.len() - trace.icons;
+   Some((message_id, trace, draws))
 }
 
 /// Adds the SVG leaf of `path` to `node`, returning its handle.
@@ -330,18 +377,22 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    if !HEADERS.active() || node.is_null() || frame.is_null() {
       return node;
    }
-   let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
+   let Ok(Some((message_id, mut seen, draws))) =
+      std::panic::catch_unwind(|| drawn(symbols, SITE, frame))
+   else {
       return node;
    };
-   for draw in drawn {
+   for draw in draws {
       node = match (&draw, &symbols.text) {
          (Draw::Icon(path, color), _) => push_icon(symbols, node, path, *color),
          (Draw::Text(span), Some(text)) => push_span(symbols, text, node, span),
          (Draw::Text(_), None) => node,
       };
       if node.is_null() {
+         seen.dropped = true;
          break;
       }
    }
+   let _ = std::panic::catch_unwind(|| trace(message_id, seen));
    node
 }
