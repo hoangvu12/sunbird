@@ -4670,8 +4670,13 @@ pub use relative_time::{
    relative_time,
 };
 
+pub mod autocomplete;
 mod buttons;
 
+pub use autocomplete::{
+   EmojiAutocomplete,
+   emoji_autocomplete,
+};
 pub use buttons::{
    ButtonRow,
    HeaderToolbar,

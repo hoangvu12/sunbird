@@ -19,6 +19,7 @@ use rquickjs::{
 
 use crate::{
    accessories,
+   autocomplete,
    context_menu::{
       self,
       MenuKind,
@@ -40,28 +41,30 @@ use crate::{
 #[derive(Default)]
 pub struct Desktop<'js> {
    /// `phoenix.ui.addMessageAccessory` callbacks.
-   pub accessories:   RefCell<Vec<DesktopAccessory<'js>>>,
+   pub accessories:         RefCell<Vec<DesktopAccessory<'js>>>,
    /// `phoenix.ui.addMemberDecoration` callbacks.
-   pub members:       RefCell<Vec<DesktopMember<'js>>>,
+   pub members:             RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageHeaderDecoration` callbacks.
-   pub headers:       RefCell<Vec<DesktopMember<'js>>>,
+   pub headers:             RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` and `addContextMenuItem` callbacks.
-   pub actions:       RefCell<Vec<DesktopAction<'js>>>,
+   pub actions:             RefCell<Vec<DesktopAction<'js>>>,
    /// `phoenix.ui.menus` and its handles, made when the first plugin loads.
    #[expect(
       clippy::type_complexity,
       reason = "the object and the handles it holds"
    )]
-   pub menus:         RefCell<Option<(Object<'js>, Vec<(MenuKind, Object<'js>)>)>>,
+   pub menus:               RefCell<Option<(Object<'js>, Vec<(MenuKind, Object<'js>)>)>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
-   pub page_buttons:  RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   pub page_buttons:        RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
-   pub emoji_pickers: RefCell<Vec<(u64, String)>>,
+   pub emoji_pickers:       RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addServerRailButton` press handlers.
-   pub rail_buttons:  RefCell<Vec<DesktopRailButton<'js>>>,
+   pub rail_buttons:        RefCell<Vec<DesktopRailButton<'js>>>,
    /// `phoenix.ui.addHeaderButton` and `addComposerButton` registrations.
-   pub buttons:       RefCell<Vec<DesktopButton<'js>>>,
+   pub buttons:             RefCell<Vec<DesktopButton<'js>>>,
+   /// `phoenix.messages.onEmojiAutocomplete` handlers by id and plugin.
+   pub emoji_autocompletes: RefCell<Vec<(u64, String, Function<'js>)>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -126,6 +129,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    pickers.retain(|(_, plugin)| plugin != name);
    emoji::unlock(!pickers.is_empty());
    drop(pickers);
+
+   let mut completes = registry.emoji_autocompletes.borrow_mut();
+   completes.retain(|(_, plugin, _)| plugin != name);
+   autocomplete::set_handlers(completes.len());
+   drop(completes);
 
    let mut buttons = registry.rail_buttons.borrow_mut();
    let gone = buttons

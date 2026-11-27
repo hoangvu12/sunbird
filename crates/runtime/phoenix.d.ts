@@ -1158,6 +1158,37 @@ declare namespace Phoenix {
     /// Reactions and the rest keep the lock, and nothing else about Nitro changes. Desktop has no
     /// picker presses to report: the handler is never called there, only the unlock applies.
     onEmojiPick(handler: (emojiId: string, ctx: UiContext) => string | void): Remover;
+    /// Desktop only, and only where its hooks decoded on this build. Runs when an emoji
+    /// autocomplete in the message box (`:` and the others built on Phoenix's emoji search) has
+    /// matched, with the query after the sentinel and every match, best ranked first, before
+    /// Phoenix cuts the list to the rows it shows. Return the candidates to show, in order (the
+    /// same objects, reordered or filtered; any left out are hidden), or nothing to keep the list.
+    /// Runs on Phoenix's UI thread on every keystroke, so keep it quick and synchronous.
+    onEmojiAutocomplete?(
+      handler: (
+        query: string,
+        candidates: EmojiCandidate[],
+        ctx: EmojiAutocompleteContext
+      ) => EmojiCandidate[] | void
+    ): Remover;
+  }
+
+  /// One emoji an autocomplete matched. Custom emojis have `id`, `animated` and `guildId`;
+  /// Unicode ones only `name`.
+  interface EmojiCandidate {
+    readonly name: string;
+    readonly id?: string;
+    readonly animated?: boolean;
+    /// The server the emoji belongs to, null for one of no server (an app's).
+    readonly guildId?: string | null;
+    /// In the user's favorites, as Phoenix last cached them.
+    readonly favorite: boolean;
+  }
+
+  interface EmojiAutocompleteContext {
+    channelId: string;
+    /// The open channel's server, null in DMs or when unknown.
+    guildId: string | null;
   }
 
   /// `channelId` is the open channel, `reply` posts a local message there.

@@ -5,6 +5,7 @@
 #![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 
 mod accessories;
+mod autocomplete;
 mod badges;
 mod buttons;
 mod call_idle;
@@ -133,6 +134,7 @@ pub fn prepare() -> Result<(), Error> {
    relative_time::install(&image);
    trust::install(&image);
    call_idle::install(&image);
+   autocomplete::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {

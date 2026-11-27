@@ -226,6 +226,25 @@ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    )
 }
 
+/// [`engine`] if it frees up within `wait`, for hooks on a UI thread that
+/// must not stall behind a busy plugin.
+pub fn engine_within(
+   wait: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+   let js = &STATE.get()?.js;
+   let deadline = std::time::Instant::now() + wait;
+   loop {
+      match js.try_lock() {
+         Ok(guard) => return Some(guard),
+         Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+         Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+         },
+         Err(std::sync::TryLockError::WouldBlock) => return None,
+      }
+   }
+}
+
 /// Runs matching `phoenix.discord.onRequest` hooks on an outgoing Discord API
 /// request.
 #[must_use]
