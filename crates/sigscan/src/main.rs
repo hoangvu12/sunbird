@@ -491,6 +491,21 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
+         report(
+            "emoji autocomplete",
+            desktop::emoji_autocomplete(image).map(|found| {
+               let guild = found.channel_guild.map_or_else(
+                  || "no channel lookup".to_owned(),
+                  |(get, map)| format!("channel get {} +{map:#x}", at(get)),
+               );
+               format!(
+                  "rank {}, truncate {}, search {}, {guild}",
+                  at(found.rank),
+                  at(found.truncate),
+                  at(found.search)
+               )
+            }),
+         );
       },
       Machine::Aarch64 if macho && image.file_name() == macos::EXECUTABLE => {
          report("access gate", macos::access_gate(image).map(at));

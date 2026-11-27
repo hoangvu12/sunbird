@@ -4652,8 +4652,13 @@ mod tests {
    }
 }
 
+pub mod autocomplete;
 mod buttons;
 
+pub use autocomplete::{
+   EmojiAutocomplete,
+   emoji_autocomplete,
+};
 pub use buttons::{
    ButtonRow,
    HeaderToolbar,
