@@ -17,13 +17,20 @@ use rquickjs::{
    Object,
 };
 
+#[cfg(target_arch = "x86_64")]
+use crate::counts::{
+   self,
+   Count,
+};
 use crate::{
    accessories,
    autocomplete,
+   composer,
    context_menu::{
       self,
       MenuKind,
    },
+   double_click,
    emoji,
    js::ui::{
       DesktopAccessory,
@@ -59,6 +66,13 @@ pub struct Desktop<'js> {
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:       RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
+   pub double_taps:         RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.hide` holds by id and plugin.
+   pub hides:               RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.hideCount` holds by id and plugin.
+   #[cfg(target_arch = "x86_64")]
+   pub hidden_counts:       RefCell<Vec<(u64, String, Count)>>,
    /// `phoenix.ui.addServerRailButton` press handlers.
    pub rail_buttons:        RefCell<Vec<DesktopRailButton<'js>>>,
    /// `phoenix.ui.addHeaderButton` and `addComposerButton` registrations.
@@ -83,8 +97,8 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, emoji pick handlers, rail buttons and tweak enables `name`
-/// registered and redraws Discord without them.
+/// callbacks, emoji pick handlers, hidden counts, rail buttons and tweak
+/// enables `name` registered and redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    tweaks::unload(name);
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
@@ -129,6 +143,26 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    pickers.retain(|(_, plugin)| plugin != name);
    emoji::unlock(!pickers.is_empty());
    drop(pickers);
+
+   let mut taps = registry.double_taps.borrow_mut();
+   taps.retain(|(_, plugin, _)| plugin != name);
+   double_click::set_active(!taps.is_empty());
+   drop(taps);
+
+   registry.hides.borrow_mut().retain(|(_, plugin)| {
+      let held = plugin == name;
+      if held {
+         composer::hide_gift(false);
+      }
+      !held
+   });
+
+   #[cfg(target_arch = "x86_64")]
+   {
+      let mut hidden = registry.hidden_counts.borrow_mut();
+      hidden.retain(|(_, plugin, _)| plugin != name);
+      counts::hide(hidden.iter().map(|&(.., count)| count));
+   }
 
    let mut completes = registry.emoji_autocompletes.borrow_mut();
    completes.retain(|(_, plugin, _)| plugin != name);

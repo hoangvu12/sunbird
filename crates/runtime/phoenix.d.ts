@@ -894,10 +894,44 @@ declare namespace Phoenix {
     guildEmojisUpdate: GuildEmojisUpdate;
   }
 
+  /// Outgoing Voice State Update payload (gateway op 4).
+  interface VoiceStateUpdate {
+    guild_id: string | null;
+    channel_id: string | null;
+    self_mute: boolean;
+    self_deaf: boolean;
+    self_video?: boolean;
+    flags?: number;
+    preferred_region?: string | null;
+    preferred_regions?: string[];
+    [key: string]: unknown;
+  }
+
+  /// Outgoing gateway `d` payload types by opcode, for `phoenix.gateway.onSend`.
+  interface GatewaySendPayloads {
+    3: Record<string, unknown>;
+    4: VoiceStateUpdate;
+  }
+
+  interface GatewaySendApi {
+    /// Intercepts outgoing gateway frames for numeric opcode `op` (desktop only).
+    /// Receives the frame's `d` payload; return a replacement payload, `false` to
+    /// drop the frame, or nothing to pass the (possibly mutated) payload on.
+    /// Identify (2) and Resume (6) carry credentials and cannot be hooked.
+    onSend<Op extends keyof GatewaySendPayloads>(
+      op: Op,
+      handler: (payload: GatewaySendPayloads[Op]) => GatewaySendPayloads[Op] | false | void
+    ): Remover;
+    onSend<P = unknown>(
+      op: number,
+      handler: (payload: P) => P | false | void
+    ): Remover;
+  }
+
   /// One handle per entry in the client's gateway registry, read from the
   /// running binary. Events without a payload type here are `Sig<unknown>`, and
   /// any event can be missing from a given build.
-  type Gateway = { readonly [E in keyof GatewayPayloads]: Sig<GatewayPayloads[E]> } & {
+  type Gateway = GatewaySendApi & { readonly [E in keyof GatewayPayloads]: Sig<GatewayPayloads[E]> } & {
     readonly [event: string]: Sig<unknown> | undefined;
   };
 
@@ -1245,6 +1279,9 @@ declare namespace Phoenix {
     readonly channelId?: string | null;
     readonly currentUserId?: string | null;
     readonly message?: Message;
+    /// Desktop, on `rowDoubleTap`: presses the row's message menu item `action`, like
+    /// `"message.actions.reply"`, without showing the menu.
+    readonly press?: (action: string) => void;
   }
 
   interface PropPatchOptions {
@@ -1550,8 +1587,13 @@ declare namespace Phoenix {
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it.
+    /// function to restore it. Desktop only knows `"composer.gift"`.
     hide(accessibilityId: string): Remover;
+    /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
+    /// tab and their share of the Home button's count) or message requests (the DM list's
+    /// Message Requests row) until the returned function runs. The requests themselves stay
+    /// listed. Desktop only.
+    hideCount?(count: "friendRequests" | "messageRequests"): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.
@@ -1589,6 +1631,10 @@ declare namespace Phoenix {
     /// Shows a native Discord in-app notification banner at the top of the screen. Returns a
     /// function that dismisses it early.
     notify(options: NotifyOptions): () => void;
+    /// Suppresses haptic feedback across the app (host `Haptics` calls and view haptic props on
+    /// mobile; no-op on desktop). Absent on runtimes from before it. Call the returned function
+    /// to re-enable haptics.
+    disableHaptics?(): Remover;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
     /// A short message at the bottom of the screen, or in a banner at the top on iOS.

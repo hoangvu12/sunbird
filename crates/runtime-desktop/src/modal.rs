@@ -192,10 +192,26 @@ pub struct SettingField {
    pub kind:    FieldKind,
 }
 
-/// The one-line field modal: a plugin URL to install, or a setting.
+/// A one-line field a plugin asks for, like `phoenix.ui.addProfileTab`'s
+/// input block.
+#[derive(Clone)]
+pub struct Prompt {
+   pub title:     String,
+   pub on_submit: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// What the one-line field modal's text goes to.
+#[derive(Clone)]
+enum FieldTarget {
+   Install,
+   Setting(SettingField),
+   Prompt(Prompt),
+}
+
+/// The one-line field modal: a plugin URL to install, a setting, or a prompt.
 #[derive(Clone)]
 struct InstallUrlModal {
-   setting:      Option<SettingField>,
+   target:       FieldTarget,
    pending_init: Option<String>,
    status:       Option<(String, bool)>,
    busy:         bool,
@@ -207,9 +223,11 @@ enum ActiveModal {
       id:   u64,
       spec: PageModalSpec,
    },
+   /// A choose dialog, over the page it returns to when answered.
    Choice {
       spec:   PageModalSpec,
       choice: Arc<Choice>,
+      under:  Option<(u64, PageModalSpec)>,
    },
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
@@ -473,8 +491,8 @@ static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
-const PHASE_BUBBLE: u8 = 0;
-const PHASE_CAPTURE: u8 = 1;
+pub const PHASE_BUBBLE: u8 = 0;
+pub const PHASE_CAPTURE: u8 = 1;
 
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
@@ -537,6 +555,21 @@ unsafe fn card_press(
 /// Pushes a zero-sized listener into `div`'s `Interactivity` mouse-down list,
 /// which also makes GPUI give `div` a hitbox.
 fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
+   listen_mouse_down(div, ptr::dangling_mut::<u8>(), vtbl)
+}
+
+/// Whether the pointer is over `hitbox`, for a mouse-down listener.
+pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
+   // SAFETY: GPUI passes listeners the live `&Hitbox` and `&Window`.
+   DISMISS_SYM
+      .get()
+      .is_some_and(|sym| unsafe { (sym.is_hovered)(hitbox, window) })
+}
+
+/// [`on_mouse_down`] with `data` as the listener's `self`. A zero-sized
+/// `vtbl` keeps GPUI from reading or freeing `data`, so it may be any
+/// non-null value.
+pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
    let Some(sym) = DISMISS_SYM.get() else {
       return false;
    };
@@ -553,7 +586,7 @@ fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
       }
       (sym.push)(
          interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
-         ptr::dangling_mut::<u8>(),
+         data,
          vtbl,
       );
    }
@@ -678,17 +711,33 @@ unsafe extern "C" fn modal_button_callback(
             }
          },
          ModalAction::SubmitInstallUrl => {
-            let setting = match ACTIVE_MODAL
+            let target = match ACTIVE_MODAL
                .lock()
                .unwrap_or_else(PoisonError::into_inner)
                .as_ref()
             {
-               Some(ActiveModal::InstallUrl(inst)) => inst.setting.clone(),
+               Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
                _ => return,
             };
-            if let Some(field) = setting {
-               save_setting(app, &field);
-               return;
+            match target {
+               FieldTarget::Install => {},
+               FieldTarget::Setting(field) => {
+                  save_setting(app, &field);
+                  return;
+               },
+               FieldTarget::Prompt(prompt) => {
+                  let Some(raw) = read_url_field(app) else {
+                     set_install_status("Could not read the text field", true, false);
+                     return;
+                  };
+                  let text = raw.trim().to_owned();
+                  if text.is_empty() {
+                     return;
+                  }
+                  close_active();
+                  std::thread::spawn(move || (prompt.on_submit)(text));
+                  return;
+               },
             }
             let Some(raw) = read_url_field(app) else {
                set_install_status("Could not read URL field", true, false);
@@ -696,15 +745,15 @@ unsafe extern "C" fn modal_button_callback(
             };
             let url = raw.trim().to_owned();
             if url.is_empty() {
-               set_install_status("Enter an https:// URL ending in .js", true, false);
+               set_install_status("Enter an https:// link to a plugin .js file", true, false);
                return;
             }
             set_install_status("Downloading and installing plugin...", false, true);
             std::thread::spawn(move || {
                match phoenix_runtime::install(&url) {
-                  Ok(name) => {
+                  Ok(installed) => {
                      close_active();
-                     phoenix_ui_desktop::toast(&format!("Installed {name}"));
+                     phoenix_ui_desktop::toast(&installed.to_string());
                   },
                   Err(err) => {
                      set_install_status(&format!("{err}"), true, false);
@@ -720,13 +769,130 @@ unsafe extern "C" fn modal_button_callback(
 // Public API
 // ---------------------------------------------------------------------------
 
+/// macOS draws pages and dialogs as `AppKit` windows
+/// ([`phoenix_ui_desktop::show_panel`]), since Discord's GPUI modal has no
+/// arm64 locators.
+#[cfg(target_os = "macos")]
+mod panel {
+   use std::sync::Arc;
+
+   use phoenix_ui_desktop::{
+      PanelButton,
+      PanelSection,
+      close_panel,
+      show_panel,
+   };
+
+   use super::{
+      Choice,
+      ChoiceOption,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   fn section(section: ModalSection) -> PanelSection {
+      match section {
+         ModalSection::Buttons { title, buttons } => {
+            PanelSection::Buttons {
+               title,
+               buttons: buttons
+                  .into_iter()
+                  .map(|button| {
+                     PanelButton {
+                        label:    button.label,
+                        danger:   button.danger,
+                        on_press: button.on_press,
+                     }
+                  })
+                  .collect(),
+            }
+         },
+         ModalSection::Text { title, text } => PanelSection::Text { title, text },
+         ModalSection::Code {
+            title,
+            text,
+            monospace,
+            ..
+         } => {
+            PanelSection::Code {
+               title,
+               text,
+               monospace,
+            }
+         },
+      }
+   }
+
+   pub fn open(spec: PageModalSpec, on_close: Option<phoenix_ui_desktop::PanelAction>) -> u64 {
+      show_panel(
+         spec.title,
+         spec.sections.into_iter().map(section).collect(),
+         on_close,
+      )
+   }
+
+   /// A dialog whose buttons answer `choice` with their index and close it;
+   /// closing it any other way answers -1.
+   pub fn open_choice(
+      title: String,
+      body: Option<ModalSection>,
+      options: Vec<ChoiceOption>,
+      choice: &Arc<Choice>,
+   ) {
+      let id = Arc::new(std::sync::OnceLock::<u64>::new());
+      let mut sections: Vec<PanelSection> = body.into_iter().map(section).collect();
+      if !options.is_empty() {
+         let buttons = options
+            .into_iter()
+            .enumerate()
+            .map(|(index, option)| {
+               let (choice, id) = (Arc::clone(choice), Arc::clone(&id));
+               PanelButton {
+                  label:    option.label,
+                  danger:   option.danger,
+                  on_press: Arc::new(move || {
+                     choice.pick(i32::try_from(index).unwrap_or(-1));
+                     if let Some(&id) = id.get() {
+                        close_panel(id);
+                     }
+                  }),
+               }
+            })
+            .collect();
+         sections.push(PanelSection::Buttons {
+            title: None,
+            buttons,
+         });
+      }
+      let dismissed = Arc::clone(choice);
+      let _ = id.set(show_panel(
+         title,
+         sections,
+         Some(Arc::new(move || dismissed.pick(-1))),
+      ));
+   }
+}
+
 /// Opens a native GPUI modal for `phoenix.ui.openPage` and triggers a GPUI
 /// redraw immediately.
 pub fn open_page(spec: PageModalSpec) -> u64 {
+   if cfg!(target_os = "macos") {
+      return open_panel(spec);
+   }
    resolve_pending_choice();
    let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
    set_active(Some(ActiveModal::Page { id, spec }));
    id
+}
+
+#[cfg(target_os = "macos")]
+fn open_panel(spec: PageModalSpec) -> u64 {
+   panel::open(spec, None)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_panel(_spec: PageModalSpec) -> u64 {
+   0
 }
 
 /// Replaces the active modal. `MODAL_OPEN` changes under the same lock, so a
@@ -749,11 +915,25 @@ pub fn open_choice(
    options: Vec<ChoiceOption>,
 ) -> Arc<Choice> {
    let choice = Arc::new(Choice::new());
+   #[cfg(target_os = "macos")]
+   if cfg!(target_os = "macos") {
+      panel::open_choice(title, body, options, &choice);
+      return choice;
+   }
    if ORIG_OVERLAY_RENDER.get().is_none() {
       choice.pick(-1);
       return choice;
    }
    resolve_pending_choice();
+   let under = match ACTIVE_MODAL
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+   {
+      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
+      Some(ActiveModal::Choice { under, .. }) => under.clone(),
+      _ => None,
+   };
 
    let mut sections = Vec::with_capacity(2);
    if let Some(body) = body {
@@ -780,8 +960,9 @@ pub fn open_choice(
       });
    }
    set_active(Some(ActiveModal::Choice {
-      spec:   PageModalSpec { title, sections },
+      spec: PageModalSpec { title, sections },
       choice: Arc::clone(&choice),
+      under,
    }));
    choice
 }
@@ -813,8 +994,8 @@ fn finish_choice(choice: &Arc<Choice>, index: i32) {
    let current = matches!(guard.as_ref(), Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, choice));
    choice.pick(index);
    if current {
-      *guard = None;
-      MODAL_OPEN.store(false, Ordering::Release);
+      *guard = uncover(guard.take());
+      MODAL_OPEN.store(guard.is_some(), Ordering::Release);
    }
    drop(guard);
    if current {
@@ -830,8 +1011,41 @@ fn resolve_pending_choice() {
    }
 }
 
+/// The page a closing modal leaves on screen.
+fn uncover(closing: Option<ActiveModal>) -> Option<ActiveModal> {
+   match closing {
+      Some(ActiveModal::Choice {
+         under: Some((id, spec)),
+         ..
+      }) => Some(ActiveModal::Page { id, spec }),
+      _ => None,
+   }
+}
+
+/// Swaps the sections of page `id`, on screen or under a choose dialog.
+/// False when that page is gone.
+pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
+   let slot = match guard.as_mut() {
+      Some(
+         ActiveModal::Page { id: cur, spec }
+         | ActiveModal::Choice {
+            under: Some((cur, spec)),
+            ..
+         },
+      ) if *cur == id => spec,
+      _ => return false,
+   };
+   *slot = spec;
+   drop(guard);
+   force_redraw();
+   true
+}
+
 /// Closes an open page modal if its id still matches `id`.
 pub fn close_page(id: u64) {
+   #[cfg(target_os = "macos")]
+   phoenix_ui_desktop::close_panel(id);
    let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
    if matches!(&*guard, Some(ActiveModal::Page { id: cur, .. }) if *cur == id) {
       *guard = None;
@@ -855,7 +1069,7 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
 pub fn open_install_url() {
    resolve_pending_choice();
    set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
-      setting:      None,
+      target:       FieldTarget::Install,
       pending_init: Some(String::new()),
       status:       None,
       busy:         false,
@@ -867,7 +1081,19 @@ pub fn open_setting_editor(field: SettingField) {
    resolve_pending_choice();
    set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
       pending_init: Some(field.initial.clone()),
-      setting:      Some(field),
+      target:       FieldTarget::Setting(field),
+      status:       None,
+      busy:         false,
+   })));
+}
+
+/// Opens the one-line field for `prompt`, which gets the text when it is
+/// submitted.
+pub fn open_prompt(prompt: Prompt) {
+   resolve_pending_choice();
+   set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
+      target:       FieldTarget::Prompt(prompt),
+      pending_init: Some(String::new()),
       status:       None,
       busy:         false,
    })));
@@ -903,7 +1129,11 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
 
 fn close_active() {
    resolve_pending_choice();
-   set_active(None);
+   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
+   *guard = uncover(guard.take());
+   MODAL_OPEN.store(guard.is_some(), Ordering::Release);
+   drop(guard);
+   force_redraw();
 }
 
 fn set_editor_status(msg: &str, is_error: bool) {
@@ -1162,8 +1392,9 @@ unsafe fn set_field_text(app: *mut c_void, entity: &RawEntity, text: &str) {
       text_len: text.len(),
       tf:       ptr::from_ref(tf),
    };
-   // SAFETY: `update_entity_dyn` leases `FieldState`, calls `set_value_trampoline`
-   // synchronously on this stack frame, ends the lease, and flushes effects.
+   // SAFETY: `update_entity_dyn` leases `FieldState`, calls
+   // `set_value_trampoline` synchronously on this stack frame, ends the lease,
+   // and flushes effects.
    unsafe {
       (tf.update_entity_dyn)(
          app,
@@ -1664,7 +1895,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          },
          ActiveModal::InstallUrl(inst) => {
             Snapshot::InstallUrl(InstallUrlModal {
-               setting:      inst.setting.clone(),
+               target:       inst.target.clone(),
                pending_init: inst.pending_init.take(),
                status:       inst.status.clone(),
                busy:         inst.busy,
@@ -1718,8 +1949,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                if let Some(init) = &ed.pending_init {
                   unsafe { set_field_text(app, &ent, init) };
                }
-               // SAFETY: constructs hosted `TextArea` from `&Entity<FieldState>`
-               // in a buffer that fits it and converts to `AnyElement`.
+               // SAFETY: constructs hosted `TextArea` from
+               // `&Entity<FieldState>` in a buffer that fits it and converts to
+               // `AnyElement`.
                let mut ta_any = unsafe {
                   let mut ta = RawTextArea::zeroed();
                   (tf.text_area_new)(&raw mut ta, &raw const ent);
@@ -1787,25 +2019,20 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          )
       },
       Snapshot::InstallUrl(inst) => {
-         let lines = inst
-            .setting
-            .as_ref()
-            .is_some_and(|field| field.kind == FieldKind::Lines);
+         let lines =
+            matches!(&inst.target, FieldTarget::Setting(field) if field.kind == FieldKind::Lines);
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
             if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) = unsafe {
-                  ensure_field_entity(
-                     app,
-                     window,
-                     lines,
-                     match &inst.setting {
-                        None => "https://example.com/plugin.js",
-                        Some(field) if field.kind == FieldKind::Secret => "Leave empty to clear",
-                        Some(_) => "",
+                  ensure_field_entity(app, window, lines, match &inst.target {
+                     FieldTarget::Install => "https://example.com/plugin.js",
+                     FieldTarget::Setting(field) if field.kind == FieldKind::Secret => {
+                        "Leave empty to clear"
                      },
-                  )
+                     FieldTarget::Setting(_) | FieldTarget::Prompt(_) => "",
+                  })
                }
             {
                if let Some(init) = &inst.pending_init {
@@ -1863,10 +2090,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          if !inst.busy
             && let Some(btn) = make_modal_button(
                "sunbird-url-install",
-               if inst.setting.is_some() {
-                  "Save"
-               } else {
-                  "Install Plugin"
+               match inst.target {
+                  FieldTarget::Install => "Install Plugin",
+                  FieldTarget::Setting(_) => "Save",
+                  FieldTarget::Prompt(_) => "Send",
                },
                BtnVariant::Primary,
                BtnSize::Medium,
@@ -1875,9 +2102,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          {
             footer.push(btn);
          }
-         let (title, subtitle) = match &inst.setting {
-            Some(field) => (field.title.clone(), Some(field.plugin.clone())),
-            None => {
+         let (title, subtitle) = match &inst.target {
+            FieldTarget::Setting(field) => (field.title.clone(), Some(field.plugin.clone())),
+            FieldTarget::Prompt(prompt) => (prompt.title.clone(), None),
+            FieldTarget::Install => {
                (
                   "Install Plugin from URL".to_owned(),
                   Some("Paste an https:// URL pointing to a Sunbird .js plugin bundle.".to_owned()),
