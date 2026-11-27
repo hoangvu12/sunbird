@@ -35,7 +35,8 @@ impl Engine {
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
-            Settlement::Int(Err(err)) => Ok(Err(err)),
+            Settlement::Int(Err(err)) | Settlement::Unit(Err(err)) => Ok(Err(err)),
+            Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
             Settlement::Text(Ok(text)) => {
                rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
             },
@@ -75,6 +76,26 @@ pub enum Settlement {
    Int(Result<i32, String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
+   /// Resolves with `undefined`.
+   Unit(Result<(), String>),
+}
+
+/// Longest `phoenix.sleep`, so a typo can't park a thread for hours.
+const MAX_SLEEP_MS: f64 = 60_000.0;
+
+/// `phoenix.sleep(ms)`, since the engine has no timers and plugins need to wait
+/// out rate limits. Each call parks one thread for up to a minute.
+pub fn sleep<'js>(ctx: &Ctx<'js>, ms: f64) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let ms = if ms.is_finite() {
+      ms.clamp(0.0, MAX_SLEEP_MS)
+   } else {
+      0.0
+   };
+   let duration = std::time::Duration::from_secs_f64(ms / 1000.0);
+   in_background(ctx, move || {
+      std::thread::sleep(duration);
+      Settlement::Unit(Ok(()))
+   })
 }
 
 /// Runs `work` on its own thread and returns a promise it settles. The

@@ -589,6 +589,12 @@ fn api<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
          |ctx: Ctx<'js>, url: String, init: Opt<Object<'js>>| start_fetch(&ctx, url, init.0),
       )?,
    )?;
+   api.set(
+      "sleep",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, ms: f64| {
+         background::sleep(&ctx, ms)
+      })?,
+   )?;
    Ok(api)
 }
 

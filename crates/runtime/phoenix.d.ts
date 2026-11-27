@@ -1032,6 +1032,9 @@ declare namespace Phoenix {
     /// own, anything else the plugin started is its to undo here.
     onUnload(cleanup: () => void): void;
     fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
+    /// Resolves after `ms` milliseconds (clamped to 0..=60000), for waiting out rate limits.
+    /// Plugins have no `setTimeout`.
+    sleep(ms: number): Promise<void>;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are
     /// relative to the API base, like `/users/@me`. Rejects until the app has made a request of its
     /// own.
