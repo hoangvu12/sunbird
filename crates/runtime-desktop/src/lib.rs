@@ -7,6 +7,7 @@
 mod accessories;
 mod badges;
 mod buttons;
+mod call_idle;
 mod context_menu;
 mod discord;
 mod emoji;
@@ -131,6 +132,7 @@ pub fn prepare() -> Result<(), Error> {
    emoji::install(&image);
    relative_time::install(&image);
    trust::install(&image);
+   call_idle::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {

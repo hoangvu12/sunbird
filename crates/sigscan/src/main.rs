@@ -413,6 +413,29 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
          report(
+            "call idle",
+            desktop::call_idle(image).map(|found| {
+               format!(
+                  "{} (bucket call {} to {})",
+                  at(found.task),
+                  at(found.site),
+                  at(found.bucket)
+               )
+            }),
+         );
+         report(
+            "afk timeout",
+            desktop::afk_timeout(image).map(|found| {
+               format!(
+                  "move {} (call {}), disconnect {} (call {})",
+                  at(found.move_to),
+                  at(found.move_site),
+                  at(found.disconnect),
+                  at(found.disconnect_site)
+               )
+            }),
+         );
+         report(
             "emoji check",
             desktop::emoji_check(image).and_then(|check| {
                prologues

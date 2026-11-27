@@ -1024,6 +1024,9 @@ declare namespace Phoenix {
     /// on while any enable asks for it. Links that open an app and known abusive domains still
     /// warn.
     readonly alwaysTrust?: Tweak<{ links?: boolean; files?: boolean }>;
+    /// Discord stops ending a DM or group call after three minutes alone in it, and stops moving
+    /// an idle user to the server's AFK channel or disconnecting them for it.
+    readonly disableCallIdle?: Tweak;
   }
 
   interface Bridge {

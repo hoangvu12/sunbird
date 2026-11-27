@@ -22,6 +22,7 @@ use rquickjs::{
 };
 
 use crate::{
+   call_idle,
    relative_time,
    trust,
 };
@@ -45,6 +46,11 @@ const TWEAKS: &[Tweak] = &[
       name:      "alwaysTrust",
       available: trust::available,
       apply:     trust::apply,
+   },
+   Tweak {
+      name:      "disableCallIdle",
+      available: call_idle::available,
+      apply:     |held| call_idle::keep(!held.is_empty()),
    },
 ];
 
