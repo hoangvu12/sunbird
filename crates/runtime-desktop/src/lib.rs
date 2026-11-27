@@ -5,6 +5,7 @@
 #![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 
 mod accessories;
+mod autocomplete;
 mod badges;
 mod buttons;
 mod context_menu;
@@ -127,6 +128,7 @@ pub fn prepare() -> Result<(), Error> {
    message::install(&image);
    badges::install(&image);
    emoji::install(&image);
+   autocomplete::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
