@@ -1004,6 +1004,21 @@ declare namespace Phoenix {
     readonly discord: Discord;
     /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`).
     readonly bridge: Bridge;
+    /// Behaviour patches with no UI, on Desktop Phoenix only. A handle is missing when its patch
+    /// did not install on this build.
+    readonly tweaks?: Tweaks;
+  }
+
+  interface Tweak<O = {}> {
+    /// Turns the patch on and returns its remover. It stays on while any plugin holds an enable,
+    /// and goes off with the plugin.
+    enable(options?: O): () => void;
+  }
+
+  interface Tweaks {
+    /// Relative times ("3 hours ago", "in 2 days", `<t:..:R>`) round down instead of to the
+    /// nearest unit, so 1 hour 50 minutes reads "an hour ago".
+    readonly dontRoundTimestamps?: Tweak;
   }
 
   interface Bridge {

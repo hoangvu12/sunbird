@@ -4652,6 +4652,13 @@ mod tests {
    }
 }
 
+mod relative_time;
+
+pub use relative_time::{
+   RelativeTime,
+   relative_time,
+};
+
 mod buttons;
 
 pub use buttons::{

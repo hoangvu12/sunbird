@@ -399,6 +399,20 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          );
          report("media fetch", desktop::media_fetch(image).map(at));
          report(
+            "relative time",
+            desktop::relative_time(image).map(|found| {
+               format!(
+                  "{} (round {} at {}), next change {} (bucket call {}, round call {})",
+                  at(found.bucket),
+                  at(found.round),
+                  found.rounds.map(at).join(" "),
+                  at(found.next_change),
+                  at(found.next_bucket),
+                  at(found.next_round)
+               )
+            }),
+         );
+         report(
             "emoji check",
             desktop::emoji_check(image).and_then(|check| {
                prologues

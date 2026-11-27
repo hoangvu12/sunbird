@@ -2,6 +2,7 @@
 //! accessories, and `phoenix.native` for the console.
 
 pub mod native;
+pub mod tweaks;
 pub mod ui;
 
 use std::{
@@ -79,9 +80,10 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, emoji pick handlers and rail buttons `name` registered and
-/// redraws Discord without them.
+/// callbacks, emoji pick handlers, rail buttons and tweak enables `name`
+/// registered and redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
+   tweaks::unload(name);
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };

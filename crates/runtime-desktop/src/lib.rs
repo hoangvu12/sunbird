@@ -20,6 +20,7 @@ mod message;
 mod modal;
 mod os;
 mod rail;
+mod relative_time;
 mod settings;
 mod staff;
 
@@ -127,6 +128,7 @@ pub fn prepare() -> Result<(), Error> {
    message::install(&image);
    badges::install(&image);
    emoji::install(&image);
+   relative_time::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
