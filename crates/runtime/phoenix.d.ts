@@ -1063,6 +1063,9 @@ declare namespace Phoenix {
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
     readonly spotify?: Spotify;
+    /// Behaviour patches with no UI, on Desktop Phoenix only. A handle is missing when its patch
+    /// did not install on this build.
+    readonly tweaks?: Tweaks;
     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
     readonly fonts?: Fonts;
   }
@@ -1075,6 +1078,23 @@ declare namespace Phoenix {
     /// The Spotify activity stays in your presence while you are idle. Discord's setting for
     /// showing Spotify still applies.
     keepActivityWhenIdle?(): Remover;
+  }
+
+  interface Tweak<O = {}> {
+    /// Turns the patch on and returns its remover. It stays on while any plugin holds an enable,
+    /// and goes off with the plugin.
+    enable(options?: O): () => void;
+  }
+
+  interface Tweaks {
+    /// Relative times ("3 hours ago", "in 2 days", `<t:..:R>`) round down instead of to the
+    /// nearest unit, so 1 hour 50 minutes reads "an hour ago".
+    readonly dontRoundTimestamps?: Tweak;
+    /// Skips the "Leaving Discord" warning on websites (`links`) and the "Potential Dangerous
+    /// Download" warning (`files`). A missing option counts as `true`; enables merge, so a half is
+    /// on while any enable asks for it. Links that open an app and known abusive domains still
+    /// warn.
+    readonly alwaysTrust?: Tweak<{ links?: boolean; files?: boolean }>;
   }
 
   /// Installed font family names, like `"Pretendard"`. An empty or missing one keeps Discord's.

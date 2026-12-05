@@ -5,6 +5,7 @@ pub mod commands;
 pub mod fonts;
 pub mod native;
 pub mod themes;
+pub mod tweaks;
 pub mod ui;
 
 use std::{

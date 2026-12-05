@@ -25,6 +25,7 @@ use crate::{
    },
    forward,
    reactions,
+   relative_time,
    roles,
    sidebar,
    spotify::{
@@ -32,6 +33,7 @@ use crate::{
       Tweak,
    },
    stream,
+   trust,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,9 @@ pub enum Hold {
    HiddenCalls,
    Spotify(Tweak),
    WheelLineHeight,
+   RoundDown,
+   TrustLinks,
+   TrustFiles,
 }
 
 struct Held {
@@ -80,6 +85,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FavoriteMedia => false,
       Hold::StreamQuality => stream::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
+      Hold::RoundDown => relative_time::ready(),
+      Hold::TrustLinks => trust::links_ready(),
+      Hold::TrustFiles => trust::files_ready(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) => true,
    };
    if !taken {
@@ -139,6 +147,9 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::FavoriteMedia
          | Hold::StreamQuality
          | Hold::HiddenCalls
+         | Hold::RoundDown
+         | Hold::TrustLinks
+         | Hold::TrustFiles
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
       }
@@ -170,4 +181,9 @@ fn apply(held: &[Held]) {
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+   relative_time::floor(held.iter().any(|entry| entry.hold == Hold::RoundDown));
+   trust::trust(
+      held.iter().any(|entry| entry.hold == Hold::TrustLinks),
+      held.iter().any(|entry| entry.hold == Hold::TrustFiles),
+   );
 }

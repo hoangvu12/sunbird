@@ -51,6 +51,7 @@ mod os;
 mod reactions;
 mod ready;
 mod recovery;
+mod relative_time;
 #[cfg(windows)]
 mod restart;
 mod roles;
@@ -66,6 +67,7 @@ mod staff;
 mod sticker;
 mod stream;
 mod toolbar;
+mod trust;
 mod user_panel;
 mod views;
 #[cfg(target_os = "linux")] mod wheel;
@@ -394,6 +396,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("forward", || forward::install(&ix));
    feature("reactions", || reactions::install(&ix));
+   if X86_CODE {
+      feature("relative_time", || relative_time::install(&image, &ix));
+   }
+   if cfg!(windows) {
+      feature("trust", || trust::install(&image, &ix));
+   }
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));

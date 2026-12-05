@@ -301,6 +301,16 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
+pub static RELATIVE_TIME: Locator<locate::relative_time::RelativeTime> =
+   Locator::new("relative_time::relative_time", |ix| {
+      locate::relative_time::relative_time(ix)
+   });
+pub static TRUSTED_DOMAIN: Locator<usize> =
+   Locator::new("trust::trusted_domain", |ix| locate::trust::trusted_domain(ix));
+pub static SUSPICIOUS_DOWNLOAD: Locator<usize> =
+   Locator::new("trust::suspicious_download", |ix| {
+      locate::trust::suspicious_download(ix)
+   });
 pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
