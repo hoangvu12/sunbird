@@ -163,6 +163,7 @@ pub fn building_with_versions<R>(
    default_text_rgba: Option<u32>,
    build: impl FnOnce() -> R,
 ) -> R {
+   crate::message_decoration::trace("body", message_id, || "built".to_owned());
    let outer = RENDERING.replace(Some(Rendering {
       message_id,
       default_text_rgba,
@@ -190,8 +191,12 @@ unsafe extern "C" fn content_detour(
    // SAFETY: the content call's own arguments, forwarded verbatim.
    let drawn = unsafe { original(message, a1, context, a3, s0, s1, s2, s3, s4, s5) };
    let Some(rendering) = RENDERING.take() else {
+      crate::message_decoration::trace("content", 0, || "outside the body builder".to_owned());
       return drawn;
    };
+   crate::message_decoration::trace("content", rendering.message_id, || {
+      format!("called, content null {}, context null {}", drawn.is_null(), context.is_null())
+   });
    // SAFETY: runs inside the body builder, which made `drawn` and `context`.
    unsafe { versions_above(drawn, rendering, context) }
 }
@@ -254,12 +259,14 @@ unsafe fn versions_above(
    rendering: Rendering,
    context: *const c_void,
 ) -> *mut c_void {
+   let id = rendering.message_id;
    let Some(nodes) = NODES.get() else {
+      crate::message_decoration::trace("versions", id, || "no node calls".to_owned());
       return drawn;
    };
-   let Some(found) = crate::message_decoration::of(rendering.message_id)
-      .filter(|found| !found.versions.is_empty())
+   let Some(found) = crate::message_decoration::of(id).filter(|found| !found.versions.is_empty())
    else {
+      crate::message_decoration::trace("versions", id, || "none to draw".to_owned());
       return drawn;
    };
    let deleted = found.style == MessageStyle::DeletedText;
@@ -269,18 +276,29 @@ unsafe fn versions_above(
    unsafe {
       let mut column = (nodes.flex_col)((nodes.flex)((nodes.new)()));
       if column.is_null() {
+         crate::message_decoration::trace("versions", id, || "no column".to_owned());
          return drawn;
       }
       let skip = found.versions.len().saturating_sub(MAX_VERSIONS);
+      let mut lines = 0;
       for version in &found.versions[skip..] {
          let line = version_line(nodes, version, &palette, context, deleted);
          if !line.is_null() {
             column = (nodes.child)(column, line);
+            lines += 1;
          }
          if column.is_null() {
+            crate::message_decoration::trace("versions", id, || "column lost".to_owned());
             return drawn;
          }
       }
+      crate::message_decoration::trace("versions", id, || {
+         format!(
+            "drew {lines} of {} lines above the content, content null {}",
+            found.versions.len() - skip,
+            drawn.is_null()
+         )
+      });
       if drawn.is_null() {
          column
       } else {

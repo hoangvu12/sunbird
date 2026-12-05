@@ -1,9 +1,14 @@
-use std::sync::{
-   Arc,
-   LazyLock,
-   OnceLock,
-   RwLock,
-   mpsc,
+use std::{
+   collections::HashMap,
+   sync::{
+      Arc,
+      LazyLock,
+      Mutex,
+      OnceLock,
+      PoisonError,
+      RwLock,
+      mpsc,
+   },
 };
 
 use phoenix_runtime::{
@@ -20,6 +25,7 @@ use crate::{
 };
 
 const MAX_CACHE_ENTRIES: usize = 8192;
+const MAX_TRACED: usize = 4096;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Entry {
@@ -31,6 +37,43 @@ enum Entry {
 static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+static TRACING: LazyLock<bool> =
+   LazyLock::new(|| std::env::var_os("SUNBIRD_TRACE_BODIES").is_some_and(|value| value == "1"));
+static TRACED: LazyLock<Mutex<HashMap<(&'static str, u64), String>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Logs `state` of message `id` at `site` when `SUNBIRD_TRACE_BODIES=1` and
+/// it differs from what was last logged there.
+pub fn trace(site: &'static str, id: u64, state: impl FnOnce() -> String) {
+   if !*TRACING {
+      return;
+   }
+   let state = state();
+   let mut traced = TRACED.lock().unwrap_or_else(PoisonError::into_inner);
+   if traced.get(&(site, id)) == Some(&state) {
+      return;
+   }
+   if traced.len() >= MAX_TRACED {
+      traced.clear();
+   }
+   log::info!("trace bodies: {site} {id}: {state}");
+   traced.insert((site, id), state);
+}
+
+fn summary(decoration: Option<&MessageDecoration>) -> String {
+   decoration.map_or_else(
+      || "nothing".to_owned(),
+      |decoration| {
+         format!(
+            "{} versions, {:?}, grayscale media {}, {} grayscale attachments",
+            decoration.versions.len(),
+            decoration.style,
+            decoration.grayscale_media,
+            decoration.grayscale_attachments.len()
+         )
+      },
+   )
+}
 
 fn active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::Message)
@@ -43,14 +86,21 @@ pub fn of(message: u64) -> Option<Arc<MessageDecoration>> {
       return None;
    }
    match CACHE.read().ok()?.get(message) {
-      Some(Entry::Ready(decoration) | Entry::Refreshing(decoration)) => return decoration.clone(),
-      Some(Entry::Pending) => return None,
+      Some(Entry::Ready(decoration) | Entry::Refreshing(decoration)) => {
+         trace("lookup", message, || format!("cached {}", summary(decoration.as_deref())));
+         return decoration.clone();
+      },
+      Some(Entry::Pending) => {
+         trace("lookup", message, || "pending".to_owned());
+         return None;
+      },
       None => {},
    }
    let mut cache = CACHE.write().ok()?;
    if !cache.contains_key(message) {
       cache.insert(message, Entry::Pending);
       drop(cache);
+      trace("lookup", message, || "missed, asking".to_owned());
       let _ = worker().send(message);
    }
    None
@@ -66,11 +116,17 @@ pub fn redecorate(message: Option<u64>) {
       invalidate_discord_windows();
       return;
    };
-   let drawn = match cache.get(id) {
-      Some(Entry::Ready(decoration) | Entry::Refreshing(decoration)) => decoration.clone(),
-      Some(Entry::Pending) | None => return,
+   let entry = match cache.get(id) {
+      Some(Entry::Ready(decoration) | Entry::Refreshing(decoration)) => {
+         Entry::Refreshing(decoration.clone())
+      },
+      Some(Entry::Pending) => Entry::Pending,
+      None => return,
    };
-   cache.insert(id, Entry::Refreshing(drawn));
+   trace("redecorate", id, || {
+      format!("asking again, pending {}", entry == Entry::Pending)
+   });
+   cache.insert(id, entry);
    drop(cache);
    if active() {
       let _ = worker().send(id);
@@ -100,8 +156,12 @@ fn worker() -> &'static mpsc::Sender<u64> {
                      .filter(|decoration| *decoration != MessageDecoration::default())
                      .map(Arc::new);
                   let differs = decoration != drawn;
+                  let answer = summary(decoration.as_deref());
                   let published = CACHE.write().is_ok_and(|mut cache| {
                      cache.replace_at(id, revision, Entry::Ready(decoration)).is_some()
+                  });
+                  trace("answer", id, || {
+                     format!("{answer}, published {published}, changed {differs}")
                   });
                   changed |= published && differs;
                }

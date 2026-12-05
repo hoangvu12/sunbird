@@ -4,7 +4,6 @@ use std::{
       HashMap,
       HashSet,
    },
-   thread::LocalKey,
 };
 
 use sunbird::plugin::{
@@ -67,8 +66,6 @@ use sunbird::plugin::{
       MessageAction,
       MessageSurface,
       Mounted,
-      Piece,
-      Rendered,
       Tab,
       add_channel_action,
       add_message_action_at,
@@ -182,7 +179,6 @@ enum DeleteStyle {
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-   History,
    Message,
    Create,
    Update,
@@ -199,7 +195,6 @@ enum Hook {
    ClearChannel,
 }
 
-const RED: u32 = 0xFFF23F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
@@ -265,7 +260,6 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::new());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
-   static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static MENUS: RefCell<(Vec<Action>, Vec<Mounted>)> = const { RefCell::new((Vec::new(), Vec::new())) };
    static UNHIGHLIGHTED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static MESSAGE: RefCell<Option<Decorator>> = const { RefCell::new(None) };
@@ -627,18 +621,8 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-fn removed_text(entry: &Entry) -> String {
-   entry
-      .changes
-      .iter()
-      .filter(|change| change.removed)
-      .map(|change| format!("Removed {} · {}", change.text, clock(change.at)))
-      .collect::<Vec<_>>()
-      .join("\n")
-}
-
-fn invalidate(decorator: &'static LocalKey<RefCell<Option<Decorator>>>, id: Option<u64>) {
-   decorator.with_borrow(|decorator| {
+fn redraw(id: Option<u64>) {
+   MESSAGE.with_borrow(|decorator| {
       if let Some(decorator) = decorator.as_ref() {
          decorator.invalidate(id);
       }
@@ -682,12 +666,13 @@ fn decoration(id: u64, entry: &Entry, options: &Options) -> Option<MessageDecora
    } else {
       Vec::new()
    };
-   let style = match (entry.deleted_at.filter(|_| !plain(id)), options.delete_style) {
-      (None, _) => MessageStyle::Normal,
-      (Some(_), DeleteStyle::Text) => MessageStyle::DeletedText,
-      (Some(_), DeleteStyle::Overlay) => MessageStyle::DeletedOverlay,
+   let highlighted = entry.deleted_at.is_some() && !plain(id);
+   let style = match (highlighted, options.delete_style) {
+      (false, _) => MessageStyle::Normal,
+      (true, DeleteStyle::Text) => MessageStyle::DeletedText,
+      (true, DeleteStyle::Overlay) => MessageStyle::DeletedOverlay,
    };
-   let grayscale_media = entry.deleted_at.is_some();
+   let grayscale_media = highlighted;
    let grayscale_attachments =
       if options.keep_attachments { entry.removed_attachments.clone() } else { Vec::new() };
    (!versions.is_empty()
@@ -711,7 +696,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       running_on(),
       Platform::Windows | Platform::Linux | Platform::Macos
    );
-   let history = STATE.with_borrow_mut(|state| {
+   let marked = STATE.with_borrow_mut(|state| {
       let (author, bot, channel, guild) = match state.seen.get(&id) {
          Some(entry) => {
             (
@@ -722,26 +707,22 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
             )
          },
          None if desktop => (None, false, channel, guild),
-         None => return None,
+         None => return false,
       };
       if own(&options, author, state.account) || excluded(&options, author, channel, guild, bot) {
-         return None;
+         return false;
       }
       let entry = state.slot(id);
       entry.channel = channel;
       entry.guild = guild;
       entry.deleted_at.get_or_insert_with(now);
-      Some(!entry.changes.is_empty())
+      true
    });
-   let Some(history) = history else {
-      return false;
-   };
-   // Invalidation requests a redraw without queuing a synthetic gateway update.
-   invalidate(&MESSAGE, Some(id));
-   if history {
-      invalidate(&HISTORY, Some(id));
+   if marked {
+      // Invalidation requests a redraw without queuing a synthetic gateway update.
+      redraw(Some(id));
    }
-   true
+   marked
 }
 
 fn clear_saved() {
@@ -758,9 +739,7 @@ fn clear_saved() {
       ids
    });
    for &id in &ids {
-      for decorator in [&HISTORY, &MESSAGE] {
-         invalidate(decorator, Some(id));
-      }
+      redraw(Some(id));
    }
    // `storage::delete` reports no disk failure, and `set` does.
    if let Some(account) = STATE.with_borrow(|state| state.account)
@@ -844,12 +823,6 @@ fn plain(id: u64) -> bool {
    UNHIGHLIGHTED.with_borrow(|plain| plain.contains(&id))
 }
 
-fn redraw(id: u64) {
-   for decorator in [&HISTORY, &MESSAGE] {
-      invalidate(decorator, Some(id));
-   }
-}
-
 fn history_tabs(id: u64, entry: &Entry) -> Vec<Tab> {
    let sent = (id >> 22) + DISCORD_EPOCH_MS;
    let mut tabs = Vec::new();
@@ -914,7 +887,7 @@ fn clear_message(id: u64) {
             write(Level::Warn, "Could not remove a cleared deleted message");
          }
       }
-      redraw(id);
+      redraw(Some(id));
       return;
    }
    let names = entry
@@ -943,7 +916,7 @@ fn clear_message(id: u64) {
          ..entry
       };
    });
-   redraw(id);
+   redraw(Some(id));
 }
 
 fn clear_channel(channel: u64) {
@@ -1082,8 +1055,6 @@ impl Plugin for MessageLogger {
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
       ];
-      let history = decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?;
-      HISTORY.set(Some(history));
       MESSAGE.set(decorate(Hook::Message.into(), Decoration::Message.name(), 1).ok());
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
@@ -1249,9 +1220,7 @@ impl Plugin for MessageLogger {
                entry.removed_attachments = gone;
             });
             if old.is_some() {
-               for decorator in [&HISTORY, &MESSAGE] {
-                  invalidate(decorator, Some(id));
-               }
+               redraw(Some(id));
             }
             if changed {
                save();
@@ -1314,39 +1283,6 @@ impl Plugin for MessageLogger {
    async fn gateway_event(tag: Hook, _payload: &Payload) {
       if tag == Hook::Ready {
          read_account();
-      }
-   }
-
-   fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
-      bind(current_user());
-      let options = Options::load();
-      let entry = STATE.with_borrow(|state| {
-         state
-            .seen
-            .get(&id)
-            .filter(|entry| !excluded_entry(&options, entry, state.account))
-            .cloned()
-      })?;
-      match tag {
-         Hook::History => {
-            let text = removed_text(&entry);
-            if !options.keep_edits || text.is_empty() {
-               return None;
-            }
-            Some(Rendered {
-               pieces: vec![Piece {
-                  text,
-                  color: if entry.deleted_at.is_some() && !plain(id) {
-                     Some(RED)
-                  } else {
-                     None
-                  },
-                  icons: Vec::new(),
-               }],
-               tint:   None,
-            })
-         },
-         _ => None,
       }
    }
 
@@ -1483,16 +1419,14 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
-         OptionsKey::KeepAttachments => invalidate(&MESSAGE, None),
+         OptionsKey::KeepAttachments => redraw(None),
          OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
          | OptionsKey::IgnoreGuilds
          | OptionsKey::DeleteStyle => {
-            for decorator in [&HISTORY, &MESSAGE] {
-               invalidate(decorator, None);
-            }
+            redraw(None);
          },
          _ => {},
       }
@@ -1537,7 +1471,7 @@ impl Plugin for MessageLogger {
                   plain.insert(id);
                }
             });
-            redraw(id);
+            redraw(Some(id));
          },
          Hook::ClearHistory => {
             clear_message(id);
