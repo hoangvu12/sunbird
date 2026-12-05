@@ -66,7 +66,7 @@ type EditedLabelFn = unsafe extern "C" fn(*mut RawVec, *mut RawVec, *const c_voi
 type ContentFn = unsafe extern "C" fn(
    usize,
    usize,
-   *const c_void,
+   usize,
    usize,
    usize,
    usize,
@@ -89,11 +89,14 @@ struct Nodes {
 
 static NODES: OnceLock<Nodes> = OnceLock::new();
 static CONTENT: OnceLock<ContentFn> = OnceLock::new();
+static CONTEXT_OFFSET: OnceLock<usize> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 struct Rendering {
    message_id:        u64,
    default_text_rgba: Option<u32>,
+   /// The `(edited)` label's context, null when unknown.
+   context:           *const c_void,
 }
 
 thread_local! {
@@ -101,7 +104,7 @@ thread_local! {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let (nodes, site) = match locate(ix) {
+   let (nodes, sites, context_offset) = match locate(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop bodies: {err}, drawing no earlier versions");
@@ -111,24 +114,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if NODES.set(nodes).is_err() {
       return;
    }
-   // SAFETY: runs from `prepare` before Discord's threads reach the builder,
-   // and the detour takes the content call's arguments, which the locator
-   // counted.
-   let content = unsafe {
-      crate::hook_call::<ContentFn>(
-         image,
-         site,
-         content_detour as *const () as usize,
-         "desktop bodies",
-      )
-   };
-   if let Some(content) = content {
-      let _ = CONTENT.set(content);
-      log::info!("desktop bodies: earlier versions drawn above the content called @ {site:#x}");
+   let _ = CONTEXT_OFFSET.set(context_offset);
+   for site in sites {
+      // SAFETY: runs from `prepare` before Discord's threads reach the
+      // builder; every site calls the same `content`, whose arguments the
+      // locator counted and the detour takes.
+      let content = unsafe {
+         crate::hook_call::<ContentFn>(
+            image,
+            site,
+            content_detour as *const () as usize,
+            "desktop bodies",
+         )
+      };
+      if let Some(content) = content {
+         let _ = CONTENT.set(content);
+         log::info!(
+            "desktop bodies: earlier versions drawn above the content called @ {site:#x}"
+         );
+      }
    }
 }
 
-fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize), String> {
+fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, Vec<usize>, usize), String> {
    let row = crate::located::MESSAGE_ROW.get(ix)?;
    let body = crate::located::get("message::message_body", || {
       message::message_body(ix, row.func)
@@ -155,18 +163,34 @@ fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize), String> 
          edited_label: std::mem::transmute::<usize, EditedLabelFn>(found.edited_label),
       }
    };
-   Ok((nodes, found.content))
+   let mut sites = vec![found.content];
+   sites.extend(found.inner_content);
+   Ok((nodes, sites, found.context))
 }
 
-pub fn building_with_versions<R>(
+/// # Safety
+///
+/// `config` is null or the body builder's live config.
+pub unsafe fn building_with_versions<R>(
    message_id: u64,
+   config: *const c_void,
    default_text_rgba: Option<u32>,
    build: impl FnOnce() -> R,
 ) -> R {
-   crate::message_decoration::trace("body", message_id, || "built".to_owned());
+   let context = match CONTEXT_OFFSET.get() {
+      // SAFETY: the config keeps the label's context at the decoded offset.
+      Some(&offset) if !config.is_null() => unsafe {
+         config.cast::<u8>().add(offset).cast::<*const c_void>().read_unaligned()
+      },
+      _ => std::ptr::null(),
+   };
+   crate::message_decoration::trace("body", message_id, || {
+      format!("built, context null {}", context.is_null())
+   });
    let outer = RENDERING.replace(Some(Rendering {
       message_id,
       default_text_rgba,
+      context,
    }));
    let out = build();
    RENDERING.set(outer);
@@ -176,7 +200,7 @@ pub fn building_with_versions<R>(
 unsafe extern "C" fn content_detour(
    message: usize,
    a1: usize,
-   context: *const c_void,
+   a2: usize,
    a3: usize,
    s0: usize,
    s1: usize,
@@ -189,16 +213,17 @@ unsafe extern "C" fn content_detour(
       return std::ptr::null_mut();
    };
    // SAFETY: the content call's own arguments, forwarded verbatim.
-   let drawn = unsafe { original(message, a1, context, a3, s0, s1, s2, s3, s4, s5) };
+   let drawn = unsafe { original(message, a1, a2, a3, s0, s1, s2, s3, s4, s5) };
    let Some(rendering) = RENDERING.take() else {
       crate::message_decoration::trace("content", 0, || "outside the body builder".to_owned());
       return drawn;
    };
    crate::message_decoration::trace("content", rendering.message_id, || {
-      format!("called, content null {}, context null {}", drawn.is_null(), context.is_null())
+      format!("called, content null {}", drawn.is_null())
    });
-   // SAFETY: runs inside the body builder, which made `drawn` and `context`.
-   unsafe { versions_above(drawn, rendering, context) }
+   // SAFETY: runs inside the body builder, which made `drawn` and holds the
+   // context.
+   unsafe { versions_above(drawn, rendering) }
 }
 
 pub fn text_tint(message_id: u64) -> Option<u32> {
@@ -253,13 +278,13 @@ impl Palette {
 /// # Safety
 ///
 /// Runs inside the body builder, on Discord's render thread, where `drawn`
-/// was just made and `context` is the label's context or null.
-unsafe fn versions_above(
-   drawn: *mut c_void,
-   rendering: Rendering,
-   context: *const c_void,
-) -> *mut c_void {
-   let id = rendering.message_id;
+/// was just made and `rendering.context` is the label's context or null.
+unsafe fn versions_above(drawn: *mut c_void, rendering: Rendering) -> *mut c_void {
+   let Rendering {
+      message_id: id,
+      context,
+      ..
+   } = rendering;
    let Some(nodes) = NODES.get() else {
       crate::message_decoration::trace("versions", id, || "no node calls".to_owned());
       return drawn;

@@ -302,7 +302,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
 
 /// What the body builder makes its own nodes with, and its call drawing the
 /// message's content under the header.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyNodes {
    /// `flex(node) -> node`, then `flex_col(node) -> node`, which make the
    /// builder's root a column.
@@ -314,9 +314,14 @@ pub struct BodyNodes {
    /// node`, Discord's small `(edited)` label showing `tooltip` on hover. Both
    /// strings move in.
    pub edited_label:  usize,
-   /// The builder's one call to `content(message, _, context, ..) ->
+   /// The builder's own call to `content(message, _, context, ..) ->
    /// Option<node>`, its third argument the label's context.
    pub content:       usize,
+   /// The calls to the same `content` in the layouts the builder hands
+   /// some messages to, whose third argument is not the context.
+   pub inner_content: Vec<usize>,
+   /// Where the builder's config keeps the label's context.
+   pub context:       usize,
    /// The integer arguments `content` reads.
    pub content_arity: Option<usize>,
    /// The integer arguments the builder reads, which its detour forwards.
@@ -394,7 +399,7 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
    });
    let contents = loads
       .into_iter()
-      .filter_map(|(at, reg, _)| {
+      .filter_map(|(at, reg, offset)| {
          let from = flat.iter().position(|step| step.at == at)?;
          let mut first = None;
          flow::follow(ix.isa, &flat[from + 1..], reg, |step, holds| {
@@ -403,13 +408,13 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
                && step.at > label_site
                && holds(third)
             {
-               first = Some((step.at, target));
+               first = Some((step.at, target, offset));
             }
          });
          first
       })
       .collect::<Vec<_>>();
-   let &[(content, target)] = contents.as_slice() else {
+   let &[(content, target, context_offset)] = contents.as_slice() else {
       return Err(format!("content calls taking the label's context: {contents:x?}"));
    };
    Ok(BodyNodes {
@@ -417,9 +422,24 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
       style_mut,
       edited_label,
       content,
+      inner_content: layout_calls(ix, &func, target),
+      context: usize::try_from(context_offset).map_err(|_| "negative context offset")?,
       content_arity: super::stack_arity(ix, &ix.func(target)?),
       arity: super::stack_arity(ix, &func),
    })
+}
+
+/// The calls to `target` in the functions `builder` calls.
+fn layout_calls(ix: &Index<'_>, builder: &Func<'_>, target: usize) -> Vec<usize> {
+   let layouts = builder.calls();
+   ix.call_sites(target)
+      .into_iter()
+      .filter(|&site| {
+         ix.function(site).is_some_and(|caller| {
+            caller.start != builder.start && layouts.contains(&caller.start)
+         })
+      })
+      .collect()
 }
 
 fn style_flag(ix: &Index<'_>, func: usize) -> Option<usize> {

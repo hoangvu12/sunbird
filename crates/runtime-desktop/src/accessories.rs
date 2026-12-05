@@ -607,10 +607,14 @@ unsafe extern "C" fn build_body_detour(
          }),
       )
    };
-   crate::bodies::building_with_versions(message_id, text_rgba, || {
-      // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-      unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
-   })
+   // SAFETY: `config` is the builder's live config or null.
+   unsafe {
+      crate::bodies::building_with_versions(message_id, config, text_rgba, || {
+         // SAFETY: these are the body builder's own arguments, forwarded
+         // verbatim.
+         tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2))
+      })
+   }
 }
 
 /// # Safety
