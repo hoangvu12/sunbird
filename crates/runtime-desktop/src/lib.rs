@@ -5,6 +5,7 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod autocomplete;
 mod avatar_viewer;
 mod badges;
 mod cache;
@@ -397,6 +398,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
+   if cfg!(windows) {
+      feature("autocomplete", || autocomplete::install(&image, &ix));
+   }
    feature("sticker", || sticker::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
    #[cfg(target_os = "linux")]

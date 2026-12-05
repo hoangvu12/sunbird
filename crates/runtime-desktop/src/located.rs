@@ -271,6 +271,10 @@ pub static COMMANDS: Locator<Commands> =
 pub static GUILD_AFK: Locator<GuildAfk> =
    Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
 pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
+pub static EMOJI_AUTOCOMPLETE: Locator<locate::autocomplete::EmojiAutocomplete> =
+   Locator::new("autocomplete::emoji_autocomplete", |ix| {
+      locate::autocomplete::emoji_autocomplete(ix)
+   });
 pub static PANE_COMMANDS: Locator<PaneCommands> =
    Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =

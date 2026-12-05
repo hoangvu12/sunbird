@@ -1,6 +1,7 @@
 //! The desktop share of the `phoenix` object: `phoenix.ui` and message
 //! accessories, and `phoenix.native` for the console.
 
+pub mod autocomplete;
 pub mod commands;
 pub mod fonts;
 pub mod native;
@@ -69,6 +70,8 @@ pub struct Desktop<'js> {
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.onStickerPick` handlers by id and plugin.
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.messages.onEmojiAutocomplete` handlers by id and plugin.
+   pub emoji_autocompletes: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
@@ -173,6 +176,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    registry.sticker_pickers.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    sticker::set_active(!registry.sticker_pickers.borrow().is_empty());
+   autocomplete::unload(&registry, name);
 
    let mut taps = registry.double_taps.borrow_mut();
    taps.retain(|(_, plugin, _)| plugin != name);

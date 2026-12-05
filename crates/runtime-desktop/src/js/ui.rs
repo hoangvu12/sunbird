@@ -2269,6 +2269,15 @@ pub fn desktop_patch_api<'js>(
          move |ctx: Ctx<'js>, function: Function<'js>| on_sticker_pick(&ctx, &name, function),
       )?,
    )?;
+   if crate::autocomplete::installed() {
+      let name = plugin.to_owned();
+      messages.set(
+         "onEmojiAutocomplete",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, function: Function<'js>| {
+            super::autocomplete::on_emoji_autocomplete(&ctx, &name, function)
+         })?,
+      )?;
+   }
    api.set("commands", commands::object(ctx, plugin)?)?;
    api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
    api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
