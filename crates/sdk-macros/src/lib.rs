@@ -421,6 +421,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "message-decoration-handler",
+         grant:   None,
+         methods: &["decorate_message"],
+         items:   quote! {
+            /// How message `id` draws, for a decorator at `Decoration::Message`.
+            fn decorate_message(_tag: Tag, _id: u64) -> Option<#imports::ui::MessageDecoration> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::message_decoration_handler::Guest for SunbirdExports {
+               fn decorate_message(tag: u32, id: u64) -> Option<#imports::ui::MessageDecoration> {
+                  <#ty as Plugin>::decorate_message(Tag::try_from(tag).ok()?, id)
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

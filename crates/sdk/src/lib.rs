@@ -207,5 +207,8 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// How a whole message draws, through `Plugin::decorate_message` rather than
+      /// `Plugin::render`, on Desktop. The id is the message's.
+      Message = "message",
    }
 }

@@ -14,6 +14,7 @@ use std::{
    ptr,
    sync::atomic::{
       AtomicBool,
+      AtomicU64,
       Ordering,
    },
    thread,
@@ -23,6 +24,8 @@ use std::{
 const WM_NULL: u32 = 0x0000;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WH_GETMESSAGE: i32 = 3;
 const HC_ACTION: i32 = 0;
 /// The message is leaving the queue, so each key press is seen once.
@@ -66,6 +69,7 @@ unsafe extern "system" {
    fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
    fn GetKeyState(vk: i32) -> i16;
+   fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
    fn SetWindowsHookExW(id: i32, proc: HookProc, module: *mut c_void, thread: u32) -> *mut c_void;
    fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
 }
@@ -81,13 +85,51 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
       // which the hook may rewrite before the thread dispatches it.
       let msg = unsafe { &mut *(lparam as *mut Msg) };
-      if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
-         // Taken: Discord gets nothing to dispatch.
-         msg.message = WM_NULL;
+      match msg.message {
+         WM_KEYDOWN | WM_SYSKEYDOWN if take_key(msg.wparam, msg.lparam) => {
+            // Taken: Discord gets nothing to dispatch.
+            msg.message = WM_NULL;
+         },
+         WM_MOUSEMOVE => moved(msg.hwnd, msg.lparam),
+         WM_MOUSELEAVE => left(),
+         _ => {},
       }
    }
    // SAFETY: passes the message on to the rest of the thread's hooks.
    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+static POINTER: AtomicU64 = AtomicU64::new(NO_POINTER);
+const NO_POINTER: u64 = u64::MAX;
+
+fn moved(hwnd: *mut c_void, lparam: isize) {
+   // Client coordinates, signed 16 bits each, which go negative past the
+   // left or top edge on a second monitor.
+   #[expect(clippy::cast_possible_truncation, reason = "the words of `lparam`")]
+   let (x, y) = (f32::from(lparam as i16), f32::from((lparam >> 16) as i16));
+   // SAFETY: `hwnd` is the window the message was posted to.
+   let dpi = unsafe { GetDpiForWindow(hwnd) };
+   #[expect(clippy::cast_precision_loss, reason = "DPI is a small integer")]
+   let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+   let packed = u64::from((x / scale).to_bits()) | (u64::from((y / scale).to_bits()) << 32);
+   if POINTER.swap(packed, Ordering::Relaxed) != packed {
+      crate::pointer_moved();
+   }
+}
+
+fn left() {
+   if POINTER.swap(NO_POINTER, Ordering::Relaxed) != NO_POINTER {
+      crate::pointer_moved();
+   }
+}
+
+/// Where the pointer is over Discord's windows, in logical pixels from the
+/// client area's top left, or `None` while it is elsewhere.
+pub fn pointer() -> Option<(f32, f32)> {
+   let packed = POINTER.load(Ordering::Relaxed);
+   #[expect(clippy::cast_possible_truncation, reason = "unpacks the two halves")]
+   (packed != NO_POINTER)
+      .then(|| (f32::from_bits(packed as u32), f32::from_bits((packed >> 32) as u32)))
 }
 
 /// Whether a key press is Sunbird's: `Ctrl+Shift+X`, or a plugin's shortcut.

@@ -61,6 +61,7 @@ world plugin {
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export message-decoration-handler;
    export commands-handler;
    export gateway-handler;
    export rewrite-handler;
