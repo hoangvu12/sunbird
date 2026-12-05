@@ -45,6 +45,7 @@ use sunbird::plugin::{
    },
    settings::{
       Kind,
+      Select,
       Spec,
       SwitchSpec,
    },
@@ -60,6 +61,11 @@ use sunbird::plugin::{
       decorate,
       toast,
    },
+};
+use exports::sunbird::plugin::message_body_handler::{
+   BodyStyle,
+   MessageBody,
+   MessageVersion,
 };
 use sunbird_sdk::{
    Api,
@@ -79,7 +85,7 @@ struct Options {
    #[setting(
       key = "keepEdits",
       title = "Keep edit history",
-      description = "Show earlier versions under edited messages",
+      description = "Show earlier versions above edited messages",
       default = true
    )]
    keep_edits:           bool,
@@ -140,12 +146,27 @@ struct Options {
       default = 30.0
    )]
    days_to_keep:         f64,
+   #[setting(
+      key = "deleteStyle",
+      title = "Deleted message style",
+      description = "How deleted messages look",
+      default = DeleteStyle::Text
+   )]
+   delete_style:         DeleteStyle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum DeleteStyle {
+   #[choice(value = "text", label = "Red text")]
+   Text,
+   #[choice(value = "overlay", label = "Red overlay")]
+   Overlay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    History,
-   Deleted,
+   Body,
    Create,
    Update,
    Delete,
@@ -215,7 +236,7 @@ thread_local! {
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static BODY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
 }
 
 struct State {
@@ -567,27 +588,38 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-fn history_text(entry: &Entry) -> String {
+fn removed_text(entry: &Entry) -> String {
    entry
       .changes
       .iter()
-      .map(|change| {
-         if change.removed {
-            format!("Removed {} · {}", change.text, clock(change.at))
-         } else {
-            format!(
-               "{} · edited {}",
-               if change.text.is_empty() {
-                  "(empty)"
-               } else {
-                  &change.text
-               },
-               clock(change.at)
-            )
-         }
-      })
+      .filter(|change| change.removed)
+      .map(|change| format!("Removed {} · {}", change.text, clock(change.at)))
       .collect::<Vec<_>>()
       .join("\n")
+}
+
+fn body(entry: &Entry, options: &Options) -> Option<MessageBody> {
+   let versions = if options.keep_edits {
+      entry
+         .changes
+         .iter()
+         .filter(|change| !change.removed)
+         .map(|change| {
+            MessageVersion {
+               content:   change.text.clone(),
+               edited_at: change.at,
+            }
+         })
+         .collect()
+   } else {
+      Vec::new()
+   };
+   let style = match (entry.deleted_at, options.delete_style) {
+      (None, _) => BodyStyle::Normal,
+      (Some(_), DeleteStyle::Text) => BodyStyle::DeletedText,
+      (Some(_), DeleteStyle::Overlay) => BodyStyle::DeletedOverlay,
+   };
+   (!versions.is_empty() || style != BodyStyle::Normal).then_some(MessageBody { versions, style })
 }
 
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
@@ -625,7 +657,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       return false;
    };
    // Invalidation requests a redraw without queuing a synthetic gateway update.
-   DELETED.with_borrow(|decorator| {
+   BODY.with_borrow(|decorator| {
       if let Some(decorator) = decorator.as_ref() {
          decorator.invalidate(Some(id));
       }
@@ -659,7 +691,7 @@ fn clear_saved() {
             decorator.invalidate(Some(*id));
          }
       });
-      DELETED.with_borrow(|decorator| {
+      BODY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(*id));
          }
@@ -773,7 +805,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.5",
+   version: "0.5.0",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -798,9 +830,8 @@ impl Plugin for MessageLogger {
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
       ];
       let history = decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?;
-      let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
       HISTORY.set(Some(history));
-      DELETED.set(Some(deleted));
+      BODY.set(decorate(Hook::Body.into(), Decoration::MessageBody.name(), 1).ok());
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -952,11 +983,13 @@ impl Plugin for MessageLogger {
                entry.changes = changes.clone();
             });
             if old.is_some() {
-               HISTORY.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(Some(id));
-                  }
-               });
+               for decorator in [&HISTORY, &BODY] {
+                  decorator.with_borrow(|decorator| {
+                     if let Some(decorator) = decorator.as_ref() {
+                        decorator.invalidate(Some(id));
+                     }
+                  });
+               }
             }
             if changed {
                save();
@@ -1034,10 +1067,10 @@ impl Plugin for MessageLogger {
       })?;
       match tag {
          Hook::History => {
-            if !options.keep_edits || entry.changes.is_empty() {
+            let text = removed_text(&entry);
+            if !options.keep_edits || text.is_empty() {
                return None;
             }
-            let text = history_text(&entry);
             Some(Rendered {
                pieces: vec![Piece {
                   text,
@@ -1051,19 +1084,23 @@ impl Plugin for MessageLogger {
                tint:   None,
             })
          },
-         Hook::Deleted => {
-            let at = entry.deleted_at?;
-            Some(Rendered {
-               pieces: vec![Piece {
-                  text:  format!("Deleted · {}", clock(at)),
-                  color: Some(RED),
-                  icons: Vec::new(),
-               }],
-               tint:   Some(RED),
-            })
-         },
          _ => None,
       }
+   }
+
+   fn render_body(tag: Hook, id: Snowflake) -> Option<MessageBody> {
+      if tag != Hook::Body {
+         return None;
+      }
+      bind(current_user());
+      let options = Options::load();
+      STATE.with_borrow(|state| {
+         state
+            .seen
+            .get(&id)
+            .filter(|entry| !excluded_entry(&options, entry, state.account))
+            .and_then(|entry| body(entry, &options))
+      })
    }
 
    async fn discord_rewrite_response(
@@ -1188,8 +1225,9 @@ impl Plugin for MessageLogger {
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
-         | OptionsKey::IgnoreGuilds => {
-            for decorator in [&HISTORY, &DELETED] {
+         | OptionsKey::IgnoreGuilds
+         | OptionsKey::DeleteStyle => {
+            for decorator in [&HISTORY, &BODY] {
                decorator.with_borrow(|decorator| {
                   if let Some(decorator) = decorator.as_ref() {
                      decorator.invalidate(None);
@@ -1224,7 +1262,7 @@ fn define_settings() {
       Spec {
          key:         "keepEdits".to_owned(),
          title:       "Keep edit history".to_owned(),
-         description: Some("Show earlier versions under edited messages".to_owned()),
+         description: Some("Show earlier versions above edited messages".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,
@@ -1293,6 +1331,15 @@ fn define_settings() {
          title:       "Days to keep saved history".to_owned(),
          description: Some("0 keeps it until newer history pushes it out".to_owned()),
          kind:        Kind::Number(30.0),
+      },
+      Spec {
+         key:         "deleteStyle".to_owned(),
+         title:       "Deleted message style".to_owned(),
+         description: Some("How deleted messages look".to_owned()),
+         kind:        Kind::Select(Select {
+            options: DeleteStyle::choices(),
+            default: DeleteStyle::Text.as_str().to_owned(),
+         }),
       },
       Spec {
          key:         "clearSaved".to_owned(),
