@@ -593,8 +593,45 @@ unsafe extern "C" fn build_body_detour(
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
-   // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   // SAFETY: `msg` is the builder's live argument, and `config`'s text color
+   // slot sits at the decoded `row_colors` offset.
+   let (message_id, text_rgba) = unsafe {
+      (
+         body_message_id(msg),
+         (!config.is_null()).then(|| {
+            config
+               .cast::<u8>()
+               .add(ROW_COLORS_OFFSET.load(Ordering::Relaxed))
+               .cast::<u32>()
+               .read_unaligned()
+         }),
+      )
+   };
+   crate::bodies::building_with_versions(message_id, text_rgba, || {
+      // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+      unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   })
+}
+
+/// # Safety
+///
+/// `msg` is null or the body builder's live `&MessageViewData`.
+unsafe fn body_message_id(msg: *const c_void) -> u64 {
+   if msg.is_null() {
+      return 0;
+   }
+   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+   // SAFETY: `msg_off` was decoded from `build_message_body`'s own
+   // `message_id` read.
+   unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) }
+}
+
+fn text_tint(message_id: u64) -> Option<u32> {
+   if message_id == 0 {
+      return None;
+   }
+   crate::bodies::text_tint(message_id)
+      .or_else(|| active().then(|| cached_tint(message_id)).flatten())
 }
 
 /// Runs `build` with the body text colors set to the tint of the message
@@ -605,18 +642,11 @@ unsafe extern "C" fn build_body_detour(
 /// `msg` and `config` are the live arguments `build` passes to the body
 /// builder.
 unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
-   if !active() || msg.is_null() || config.is_null() {
+   if config.is_null() {
       return build();
    }
-
-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
-   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
-   // decoded from `build_message_body`'s own `message_id` read.
-   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-   let Some(argb) = (message_id != 0)
-      .then(|| cached_tint(message_id))
-      .flatten()
-   else {
+   // SAFETY: `msg` is the builder's live argument.
+   let Some(argb) = text_tint(unsafe { body_message_id(msg) }) else {
       return build();
    };
 
@@ -702,12 +732,11 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
    double_click::wrap_row(sret, message_id);
    #[cfg(x86_desktop)]
    crate::media::wrap_row(sret, message_id);
-   if !active() {
-      return;
-   }
-
-   let Some(items) = lookup_cached(message_id) else {
-      return;
+   let wash = crate::bodies::row_wash(message_id);
+   let items = if active() {
+      lookup_cached(message_id).unwrap_or_default()
+   } else {
+      Vec::new()
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
@@ -716,12 +745,12 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       .filter(|item| !item.text.is_empty())
       .map(|item| (item.text, item.color))
       .collect::<Vec<_>>();
-   if lines.is_empty() && tint.is_none() {
+   if lines.is_empty() && tint.is_none() && wash.is_none() {
       return;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
+      gpui::wrap_with_accessories(sret, &lines, tint, wash);
    });
 }
 

@@ -195,9 +195,31 @@ pub enum Decoration {
    Message,
 }
 
+/// An earlier version of a message, and when it was replaced in ms since the
+/// Unix epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageVersion {
+   pub content:   String,
+   pub edited_at: u64,
+}
+
+/// How a message's body is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageStyle {
+   #[default]
+   Normal,
+   /// Its text in red.
+   DeletedText,
+   /// A red wash over its row.
+   DeletedOverlay,
+}
+
 /// How wasm decorators at [`Decoration::Message`] draw one message, merged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageDecoration {
+   /// Oldest first.
+   pub versions:              Vec<MessageVersion>,
+   pub style:                 MessageStyle,
    /// Every picture in the message gray until hovered.
    pub grayscale_media:       bool,
    /// Attachments, by id, gray until hovered.

@@ -80,6 +80,8 @@ pub use platform::{
    LookError,
    MenuEntry,
    MessageDecoration,
+   MessageStyle,
+   MessageVersion,
    MountSlot,
    Notice,
    PageEvent,

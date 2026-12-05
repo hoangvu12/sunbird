@@ -12,27 +12,17 @@ use std::{
    ptr,
    sync::{
       Arc,
-      LazyLock,
       Mutex,
       OnceLock,
       PoisonError,
-      RwLock,
-      mpsc,
    },
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::{
-   Decoration,
-   MessageDecoration,
-};
+use phoenix_runtime::MessageDecoration;
 
 use crate::{
    accessories::invalidate_discord_windows,
-   cache::{
-      BoundedCache,
-      batch,
-   },
    gpui::{
       self,
       RawAnyElement,
@@ -88,28 +78,24 @@ impl Bounds {
 #[derive(Clone, Copy)]
 struct Corners([f32; 4]);
 
-#[derive(Debug, PartialEq, Eq)]
-struct Marks {
-   media:       bool,
-   attachments: Box<[u64]>,
+const fn grays_any(marks: &MessageDecoration) -> bool {
+   marks.grayscale_media || !marks.grayscale_attachments.is_empty()
 }
 
-impl Marks {
-   fn of(decoration: MessageDecoration) -> Option<Self> {
-      (decoration.grayscale_media || !decoration.grayscale_attachments.is_empty()).then(|| {
-         Self {
-            media:       decoration.grayscale_media,
-            attachments: decoration.grayscale_attachments.into_boxed_slice(),
-         }
-      })
-   }
-
-   fn grays(&self, url: Option<&str>, bounds: Bounds, radii: Corners) -> bool {
-      match url {
-         Some(url) if attachment_id(url).is_some_and(|id| self.attachments.contains(&id)) => true,
-         Some(url) => self.media && !AUTHOR_PATHS.iter().any(|path| url.contains(path)),
-         None => self.media && !looks_like_avatar(bounds, radii),
-      }
+fn grays_picture(
+   marks: &MessageDecoration,
+   url: Option<&str>,
+   bounds: Bounds,
+   radii: Corners,
+) -> bool {
+   match url {
+      Some(url)
+         if attachment_id(url).is_some_and(|id| marks.grayscale_attachments.contains(&id)) =>
+      {
+         true
+      },
+      Some(url) => marks.grayscale_media && !AUTHOR_PATHS.iter().any(|path| url.contains(path)),
+      None => marks.grayscale_media && !looks_like_avatar(bounds, radii),
    }
 }
 
@@ -147,11 +133,12 @@ static DIV_PAINT: OnceLock<PaintFn> = OnceLock::new();
 static IMG_PAINT: OnceLock<PaintFn> = OnceLock::new();
 
 thread_local! {
-   static SCOPE: RefCell<Option<Arc<Marks>>> = const { RefCell::new(None) };
+   static SCOPE: RefCell<Option<Arc<MessageDecoration>>> = const { RefCell::new(None) };
    static SOURCE: Cell<(*const u8, usize)> = const { Cell::new((ptr::null(), 0)) };
    /// The wrappers this thread built, by their `Drawable`'s address, which
    /// GPUI's element arena keeps until the frame is painted.
-   static WRAPPED: RefCell<VecDeque<(usize, Arc<Marks>)>> = const { RefCell::new(VecDeque::new()) };
+   static WRAPPED: RefCell<VecDeque<(usize, Arc<MessageDecoration>)>> =
+      const { RefCell::new(VecDeque::new()) };
 }
 
 const MAX_WRAPPED: usize = 512;
@@ -160,101 +147,11 @@ static GRAYED: Mutex<VecDeque<Bounds>> = Mutex::new(VecDeque::new());
 const MAX_GRAYED: usize = 128;
 static HOVERED: Mutex<Option<Bounds>> = Mutex::new(None);
 
-#[derive(Clone, PartialEq, Eq)]
-enum Entry {
-   Pending,
-   Refreshing(Option<Arc<Marks>>),
-   Ready(Option<Arc<Marks>>),
-}
-
-static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
-   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
-const MAX_CACHE_ENTRIES: usize = 8192;
-static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
-
-fn active() -> bool {
-   phoenix_runtime::wasm_decorates(Decoration::Message)
-}
-
-pub fn redecorate(message: Option<u64>) {
-   let Ok(mut cache) = CACHE.write() else {
-      return;
-   };
-   let Some(id) = message else {
-      cache.clear();
-      drop(cache);
-      invalidate_discord_windows();
-      return;
-   };
-   let drawn = match cache.get(id) {
-      Some(Entry::Ready(marks) | Entry::Refreshing(marks)) => marks.clone(),
-      Some(Entry::Pending) | None => return,
-   };
-   cache.insert(id, Entry::Refreshing(drawn));
-   drop(cache);
-   if active() {
-      let _ = worker().send(id);
-   }
-}
-
-fn marks(message: u64) -> Option<Arc<Marks>> {
-   match CACHE.read().ok()?.get(message) {
-      Some(Entry::Ready(marks) | Entry::Refreshing(marks)) => return marks.clone(),
-      Some(Entry::Pending) => return None,
-      None => {},
-   }
-   let mut cache = CACHE.write().ok()?;
-   if !cache.contains_key(message) {
-      cache.insert(message, Entry::Pending);
-      drop(cache);
-      let _ = worker().send(message);
-   }
-   None
-}
-
-fn worker() -> &'static mpsc::Sender<u64> {
-   WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<u64>();
-      let _ = std::thread::Builder::new()
-         .name("sunbird-media".to_owned())
-         .spawn(move || {
-            while let Ok(first) = rx.recv() {
-               let mut changed = false;
-               for id in batch(first, &rx) {
-                  let Some((revision, drawn)) = CACHE.read().ok().and_then(|cache| {
-                     let drawn = match cache.get(id)? {
-                        Entry::Pending => None,
-                        Entry::Refreshing(marks) => marks.clone(),
-                        Entry::Ready(_) => return None,
-                     };
-                     Some((cache.revision(id)?, drawn))
-                  }) else {
-                     continue;
-                  };
-                  let marks = Marks::of(phoenix_runtime::wasm_decorate_message(id)).map(Arc::new);
-                  let differs = marks != drawn;
-                  let published = CACHE
-                     .write()
-                     .is_ok_and(|mut cache| cache.replace_at(id, revision, Entry::Ready(marks)).is_some());
-                  changed |= published && differs;
-               }
-               if changed {
-                  invalidate_discord_windows();
-               }
-            }
-         });
-      tx
-   })
-}
-
 pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
    let Some(found) = FOUND.get() else {
       return;
    };
-   if message == 0 || !active() {
-      return;
-   }
-   let Some(marks) = marks(message) else {
+   let Some(marks) = crate::message_decoration::of(message).filter(|marks| grays_any(marks)) else {
       return;
    };
    let Some(mut div) = gpui::v_stack(0.0) else {
@@ -373,7 +270,7 @@ unsafe fn grays(bounds: *const Bounds, clip: *const Bounds, radii: *const Corner
             // SAFETY: the painting `Img` owns these bytes until its paint returns.
             .then(|| str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok())
             .flatten();
-         marks.grays(url, bounds, radii)
+         grays_picture(marks, url, bounds, radii)
       })
    });
    if !marked {
@@ -517,26 +414,46 @@ mod tests {
 
    #[test]
    fn deleted_messages_gray_all_but_the_authors_pictures() {
-      let deleted = Marks {
-         media:       true,
-         attachments: Box::new([]),
+      let deleted = MessageDecoration {
+         grayscale_media: true,
+         ..MessageDecoration::default()
       };
       let square = Corners([4.0; 4]);
-      assert!(deleted.grays(Some("https://cdn.discordapp.com/emojis/1.webp"), SQUARE, square));
-      assert!(deleted.grays(None, SQUARE, square));
-      assert!(!deleted.grays(Some("https://cdn.discordapp.com/avatars/1/a.webp"), SQUARE, square));
-      assert!(!deleted.grays(None, SQUARE, Corners([20.0; 4])));
+      assert!(grays_picture(
+         &deleted,
+         Some("https://cdn.discordapp.com/emojis/1.webp"),
+         SQUARE,
+         square
+      ));
+      assert!(grays_picture(&deleted, None, SQUARE, square));
+      assert!(!grays_picture(
+         &deleted,
+         Some("https://cdn.discordapp.com/avatars/1/a.webp"),
+         SQUARE,
+         square
+      ));
+      assert!(!grays_picture(&deleted, None, SQUARE, Corners([20.0; 4])));
    }
 
    #[test]
    fn removed_attachments_gray_alone() {
-      let edited = Marks {
-         media:       false,
-         attachments: Box::new([22]),
+      let edited = MessageDecoration {
+         grayscale_attachments: vec![22],
+         ..MessageDecoration::default()
       };
       let square = Corners([0.0; 4]);
-      assert!(edited.grays(Some("https://cdn.discordapp.com/attachments/1/22/a.png"), SQUARE, square));
-      assert!(!edited.grays(Some("https://cdn.discordapp.com/attachments/1/23/b.png"), SQUARE, square));
-      assert!(!edited.grays(None, SQUARE, square));
+      assert!(grays_picture(
+         &edited,
+         Some("https://cdn.discordapp.com/attachments/1/22/a.png"),
+         SQUARE,
+         square
+      ));
+      assert!(!grays_picture(
+         &edited,
+         Some("https://cdn.discordapp.com/attachments/1/23/b.png"),
+         SQUARE,
+         square
+      ));
+      assert!(!grays_picture(&edited, None, SQUARE, square));
    }
 }

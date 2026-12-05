@@ -384,7 +384,7 @@ unsafe extern "C" fn owned_bytes_clone(
 
 /// A copy of `len` bytes at `ptr` in a `Vec` from Discord's allocator, which
 /// frees it.
-fn host_vec(ptr: *const u8, len: usize) -> RawVec {
+pub fn host_vec(ptr: *const u8, len: usize) -> RawVec {
    let alloc = || {
       INSTALLED
          .get()

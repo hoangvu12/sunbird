@@ -7,6 +7,7 @@
 mod accessories;
 mod avatar_viewer;
 mod badges;
+mod bodies;
 mod cache;
 mod call_buttons;
 mod call_idle;
@@ -47,6 +48,7 @@ pub mod mana_theme;
 mod media;
 mod members;
 mod message;
+mod message_decoration;
 mod modal;
 mod notices;
 mod observers;
@@ -381,6 +383,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&ix));
+      feature("message_body", || bodies::install(&image, &ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
@@ -1438,10 +1441,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
-      Decoration::Message => {
-         #[cfg(x86_desktop)]
-         media::redecorate(id);
-      },
+      Decoration::Message => message_decoration::redecorate(id),
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

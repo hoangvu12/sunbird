@@ -18,12 +18,17 @@ use crate::{
    Decoration,
    Glyph,
    MessageDecoration,
+   MessageStyle,
+   MessageVersion,
    Piece,
    Rendered,
    WasmDecorator,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::message_decoration_handler as handler,
+         sunbird::plugin::ui,
+      },
       lock,
       session::Session,
    },
@@ -199,16 +204,24 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
 }
 
 /// How every plugin decorating at [`Decoration::Message`] draws message `id`,
-/// merged. Busy, stopped or trapped plugins add nothing.
+/// merged by priority as `message-decoration-handler` describes. Busy, stopped
+/// or trapped plugins add nothing.
 #[must_use]
 pub fn decorate_message(id: u64) -> MessageDecoration {
-   let asked = lock(&REGISTRATIONS)
+   let mut asked = lock(&REGISTRATIONS)
       .iter()
       .filter(|registration| registration.decorator.decoration == Decoration::Message)
-      .map(|registration| (registration.session.clone(), registration.tag))
+      .map(|registration| {
+         (
+            registration.decorator.priority,
+            registration.session.clone(),
+            registration.tag,
+         )
+      })
       .collect::<Vec<_>>();
+   asked.sort_by_key(|&(priority, ..)| priority);
    let mut merged = MessageDecoration::default();
-   for (session, tag) in asked {
+   for (_, session, tag) in asked {
       let Some(session) = session.upgrade() else {
          continue;
       };
@@ -218,10 +231,30 @@ pub fn decorate_message(id: u64) -> MessageDecoration {
             None => Ok(None),
          }
       });
-      if let Some(Some(decoration)) = answer {
-         merged.grayscale_media |= decoration.grayscale_media;
-         merged.grayscale_attachments.extend(decoration.grayscale_attachments);
+      let Some(Some(decoration)) = answer else {
+         continue;
+      };
+      if merged.versions.is_empty() {
+         merged.versions = decoration
+            .versions
+            .into_iter()
+            .map(|version| {
+               MessageVersion {
+                  content:   version.content,
+                  edited_at: version.edited_at,
+               }
+            })
+            .collect();
       }
+      if merged.style == MessageStyle::Normal {
+         merged.style = match decoration.style {
+            handler::MessageStyle::Normal => MessageStyle::Normal,
+            handler::MessageStyle::DeletedText => MessageStyle::DeletedText,
+            handler::MessageStyle::DeletedOverlay => MessageStyle::DeletedOverlay,
+         };
+      }
+      merged.grayscale_media |= decoration.grayscale_media;
+      merged.grayscale_attachments.extend(decoration.grayscale_attachments);
    }
    merged.grayscale_attachments.sort_unstable();
    merged.grayscale_attachments.dedup();

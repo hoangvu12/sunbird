@@ -146,17 +146,6 @@ interface ui {
       tint: option<argb>,
    }
 
-   /// How a whole message draws, from `message-decoration-handler.decorate-message` for
-   /// decorators at `message`. Plugins' answers merge: a picture is gray when any plugin asks.
-   record message-decoration {
-      /// Every picture in the message (images, attachments, emoji, stickers, embed images) is
-      /// gray until hovered, as for a deleted message.
-      grayscale-media: bool,
-      /// These attachments are gray until hovered, as for ones an edit removed. Discord's
-      /// controls for removing an attachment don't apply to them.
-      grayscale-attachments: list<snowflake>,
-   }
-
    /// Dropping it takes the UI down.
    resource mounted;
 
@@ -377,11 +366,44 @@ interface menu-handler {
    on-channel-action: async func(tag: u32, channel: snowflake);
 }
 
+/// How a whole message draws, asked per message id for decorators at `message`. Kept apart from
+/// `ui-handler` so plugins built before it keep loading.
 interface message-decoration-handler {
    use types.{snowflake};
-   use ui.{message-decoration};
 
-   /// How message `id` draws, for a decorator at `message`. Runs where `ui-handler.render` does,
-   /// so it answers from what the plugin already knows.
+   /// An earlier version of a message.
+   record message-version {
+      content: string,
+      /// When this version was replaced, in ms since the Unix epoch, which its "(edited)" label
+      /// shows on hover.
+      edited-at: u64,
+   }
+
+   enum message-style {
+      normal,
+      /// The body's text in red, the author's name left alone.
+      deleted-text,
+      /// A red wash over the row, the text in its own colors.
+      deleted-overlay,
+   }
+
+   /// Plugins' answers merge by decorator priority: the first with versions gives the versions,
+   /// the first with a style other than `normal` gives the style, and a picture is gray when any
+   /// plugin asks.
+   record message-decoration {
+      /// Drawn above the current content, oldest first, dimmed, each followed by an "(edited)"
+      /// label.
+      versions: list<message-version>,
+      style: message-style,
+      /// Every picture in the message (images, attachments, emoji, stickers, embed images) is
+      /// gray until hovered, as for a deleted message.
+      grayscale-media: bool,
+      /// These attachments are gray until hovered, as for ones an edit removed. Discord's
+      /// controls for removing an attachment don't apply to them.
+      grayscale-attachments: list<snowflake>,
+   }
+
+   /// Runs off Discord's UI threads but blocks a drawing worker, like `ui-handler.render`, so it
+   /// answers from what the plugin already knows, and is asked again after `decorator.invalidate`.
    decorate-message: func(tag: u32, id: snowflake) -> option<message-decoration>;
 }
