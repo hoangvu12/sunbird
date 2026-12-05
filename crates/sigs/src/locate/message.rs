@@ -426,40 +426,37 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
    })
 }
 
-/// The calls making a message's header in the body builder and the layouts it
-/// hands messages to.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct BodyHeader {
-   /// Each calls `header(..) -> node`, the same header builder.
-   pub sites: Vec<usize>,
-   /// The integer arguments the header builder reads, which a detour forwards.
-   pub arity: Option<usize>,
+/// A call to one of the header builders, `header(..) -> node`, which the
+/// body builder's layouts reach for a message's author line.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HeaderCall {
+   pub site:    usize,
+   pub builder: usize,
+   /// The integer arguments the builder reads, which a detour forwards.
+   pub arity:   Option<usize>,
 }
 
-/// Locates [`BodyHeader`] from the header builders `builders` the name
-/// locator found.
-pub fn body_header(ix: &Index<'_>, body: &MessageBody, builders: &[usize]) -> Found<BodyHeader> {
-   let func = ix.func(body.func)?;
-   let layouts = func.calls();
-   let in_body = |site: usize| {
-      ix.function(site)
-         .is_some_and(|caller| caller.start == func.start || layouts.contains(&caller.start))
-   };
-   let found = builders
-      .iter()
-      .map(|&builder| {
-         let sites = ix.call_sites(builder).into_iter().filter(|&site| in_body(site));
-         (builder, sites.collect::<Vec<_>>())
-      })
-      .filter(|(_, sites)| !sites.is_empty())
-      .collect::<Vec<_>>();
-   let [(builder, sites)] = &found[..] else {
-      return Err(format!("header builders called in the body: {found:x?}"));
-   };
-   Ok(BodyHeader {
-      sites: sites.clone(),
-      arity: super::stack_arity(ix, &ix.func(*builder)?),
-   })
+/// Locates every [`HeaderCall`] to the header builders `builders` the name
+/// locator found, each of which returns its node.
+pub fn header_calls(ix: &Index<'_>, builders: &[usize]) -> Found<Vec<HeaderCall>> {
+   let mut builders = builders.to_vec();
+   builders.sort_unstable();
+   builders.dedup();
+   let mut calls = Vec::new();
+   for builder in builders {
+      let arity = super::stack_arity(ix, &ix.func(builder)?);
+      calls.extend(ix.call_sites(builder).into_iter().map(|site| {
+         HeaderCall {
+            site,
+            builder,
+            arity,
+         }
+      }));
+   }
+   if calls.is_empty() {
+      return Err("no calls to the header builders".to_owned());
+   }
+   Ok(calls)
 }
 
 /// Where a node keeps its children, a `SmallVec` of `item`-byte children

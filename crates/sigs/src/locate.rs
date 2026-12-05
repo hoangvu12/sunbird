@@ -868,7 +868,7 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
-      name:     "message body header",
+      name:     "header calls",
       families: DESKTOP,
       run:      |ix| {
          if ix.isa == crate::index::Isa::Aarch64 {
@@ -876,10 +876,7 @@ pub const LOCATORS: &[Locator] = &[
          }
          let header = header::message_header(ix)?;
          let builders = header.sites.iter().map(|site| site.builder).collect::<Vec<_>>();
-         message::message_row(ix)
-            .and_then(|row| message::message_body(ix, row.func))
-            .and_then(|body| message::body_header(ix, &body, &builders))
-            .map(|found| format!("{found:x?}"))
+         message::header_calls(ix, &builders).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
