@@ -4,6 +4,7 @@ use std::{
       HashMap,
       HashSet,
    },
+   thread::LocalKey,
 };
 
 use sunbird::plugin::{
@@ -27,6 +28,7 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   json::Value,
    host::{
       current_user,
       defer,
@@ -55,6 +57,7 @@ use sunbird::plugin::{
    },
    ui::{
       Decorator,
+      MessageDecoration,
       Piece,
       Rendered,
       decorate,
@@ -154,6 +157,7 @@ enum Hook {
    MessagesGet,
    DeleteConfirm,
    Restore,
+   Media,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -181,33 +185,37 @@ struct Change {
 #[derive(Clone, Debug, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Entry {
    #[json(default)]
-   content:     String,
+   content:             String,
    #[json(default)]
-   attachments: Vec<AttachmentData>,
+   attachments:         Vec<AttachmentData>,
    #[json(default)]
-   changes:     Vec<Change>,
-   deleted_at:  Option<u64>,
-   channel:     Option<u64>,
-   guild:       Option<u64>,
-   author:      Option<u64>,
+   changes:             Vec<Change>,
    #[json(default)]
-   bot:         bool,
-   message:     Option<String>,
+   removed_attachments: Vec<u64>,
+   deleted_at:          Option<u64>,
+   channel:             Option<u64>,
+   guild:               Option<u64>,
+   author:              Option<u64>,
+   #[json(default)]
+   bot:                 bool,
+   message:             Option<String>,
 }
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct SavedRow {
-   id:          u64,
-   content:     String,
-   attachments: Vec<AttachmentData>,
-   changes:     Vec<Change>,
-   deleted_at:  Option<u64>,
-   channel:     Option<u64>,
-   guild:       Option<u64>,
-   author:      Option<u64>,
+   id:                  u64,
+   content:             String,
+   attachments:         Vec<AttachmentData>,
+   changes:             Vec<Change>,
    #[json(default)]
-   bot:         bool,
-   message:     Option<String>,
+   removed_attachments: Vec<u64>,
+   deleted_at:          Option<u64>,
+   channel:             Option<u64>,
+   guild:               Option<u64>,
+   author:              Option<u64>,
+   #[json(default)]
+   bot:                 bool,
+   message:             Option<String>,
 }
 
 thread_local! {
@@ -216,6 +224,7 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static MEDIA: RefCell<Option<Decorator>> = const { RefCell::new(None) };
 }
 
 struct State {
@@ -425,16 +434,17 @@ fn save() {
          })
          .map(|(id, entry)| {
             SavedRow {
-               id:          id.to_owned(),
-               content:     entry.content.clone(),
-               attachments: entry.attachments.clone(),
-               changes:     entry.changes.clone(),
-               deleted_at:  entry.deleted_at,
-               channel:     entry.channel,
-               guild:       entry.guild,
-               author:      entry.author,
-               bot:         entry.bot,
-               message:     entry.message.clone(),
+               id:                  id.to_owned(),
+               content:             entry.content.clone(),
+               attachments:         entry.attachments.clone(),
+               changes:             entry.changes.clone(),
+               removed_attachments: entry.removed_attachments.clone(),
+               deleted_at:          entry.deleted_at,
+               channel:             entry.channel,
+               guild:               entry.guild,
+               author:              entry.author,
+               bot:                 entry.bot,
+               message:             entry.message.clone(),
             }
          })
          .collect::<Vec<_>>();
@@ -539,6 +549,7 @@ fn bind(id: Option<u64>) {
             content: row.content,
             attachments: row.attachments,
             changes: row.changes,
+            removed_attachments: row.removed_attachments,
             deleted_at: row.deleted_at,
             channel: row.channel,
             guild: row.guild,
@@ -590,6 +601,35 @@ fn history_text(entry: &Entry) -> String {
       .join("\n")
 }
 
+fn invalidate(decorator: &'static LocalKey<RefCell<Option<Decorator>>>, id: Option<u64>) {
+   decorator.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(id);
+      }
+   });
+}
+
+fn restore_removed_attachments(
+   original: Vec<Value>,
+   mut current: Vec<Value>,
+   gone: &[u64],
+) -> Vec<Value> {
+   let id = |item: &Value| item.get("id").and_then(|id| id.unsigned());
+   let mut merged = Vec::with_capacity(original.len().max(current.len()));
+   for item in original {
+      let Some(item_id) = id(&item) else {
+         continue;
+      };
+      if let Some(at) = current.iter().position(|kept| id(kept) == Some(item_id)) {
+         merged.push(current.remove(at));
+      } else if gone.contains(&item_id) {
+         merged.push(item);
+      }
+   }
+   merged.extend(current);
+   merged
+}
+
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
    // Desktop draws the deleted mark on rows Phoenix loaded from its cache,
@@ -625,17 +665,10 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       return false;
    };
    // Invalidation requests a redraw without queuing a synthetic gateway update.
-   DELETED.with_borrow(|decorator| {
-      if let Some(decorator) = decorator.as_ref() {
-         decorator.invalidate(Some(id));
-      }
-   });
+   invalidate(&DELETED, Some(id));
+   invalidate(&MEDIA, Some(id));
    if history {
-      HISTORY.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(id));
-         }
-      });
+      invalidate(&HISTORY, Some(id));
    }
    true
 }
@@ -653,17 +686,10 @@ fn clear_saved() {
       }
       ids
    });
-   for id in &ids {
-      HISTORY.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(*id));
-         }
-      });
-      DELETED.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(*id));
-         }
-      });
+   for &id in &ids {
+      for decorator in [&HISTORY, &DELETED, &MEDIA] {
+         invalidate(decorator, Some(id));
+      }
    }
    // `storage::delete` reports no disk failure, and `set` does.
    if let Some(account) = STATE.with_borrow(|state| state.account)
@@ -773,7 +799,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.5",
+   version: "0.4.6",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -801,6 +827,9 @@ impl Plugin for MessageLogger {
       let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      let media_where_supported =
+         decorate(Hook::Media.into(), Decoration::Message.name(), 1).ok();
+      MEDIA.set(media_where_supported);
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -867,6 +896,10 @@ impl Plugin for MessageLogger {
             }
             let at = now();
             let mut removed = Vec::new();
+            let mut gone = old
+               .as_ref()
+               .map(|entry| entry.removed_attachments.clone())
+               .unwrap_or_default();
             if let Some(old) = &old {
                let kept = message
                   .attachments()
@@ -874,7 +907,7 @@ impl Plugin for MessageLogger {
                   .filter_map(|attachment| attachment.id())
                   .collect::<HashSet<_>>();
                for attachment in &old.attachments {
-                  if !kept.contains(&attachment.id) {
+                  if !kept.contains(&attachment.id) && !gone.contains(&attachment.id) {
                      removed.push(attachment.clone());
                   }
                }
@@ -893,28 +926,33 @@ impl Plugin for MessageLogger {
                   at,
                });
             }
-            let keep_attachments = Options::load().keep_attachments;
-            if !removed.is_empty() && keep_attachments {
+            let keep_attachments = options.keep_attachments;
+            let mut message = message;
+            if keep_attachments {
+               gone.extend(removed.iter().map(|attachment| attachment.id));
+            }
+            if keep_attachments && !gone.is_empty() {
                let original = old
                   .as_ref()
                   .and_then(|entry| entry.message.as_deref())
-                  .and_then(sunbird::plugin::json::Value::parse)
+                  .and_then(Value::parse)
                   .and_then(|value| value.get("attachments"))
                   .map(|value| value.items())
                   .unwrap_or_default();
                let value = payload.json();
-               let mut attachments = value
+               let current = value
                   .get("attachments")
                   .map(|value| value.items())
                   .unwrap_or_default();
-               attachments.extend(original.into_iter().filter(|attachment| {
-                  attachment
-                     .get("id")
-                     .and_then(|id| id.unsigned())
-                     .is_some_and(|id| removed.iter().any(|gone| gone.id == id))
-               }));
-               value.set("attachments", &attachments.to_json());
-               let _ = set_raw_json(payload, &value.to_text());
+               let restored = restore_removed_attachments(original, current, &gone);
+               value.set("attachments", &restored.to_json());
+               if set_raw_json(payload, &value.to_text()).is_ok()
+                  && let Some(rewritten) = payload.message()
+               {
+                  message = rewritten;
+               }
+            }
+            if keep_attachments && !removed.is_empty() {
                changes.push(Change {
                   text: removed
                      .iter()
@@ -950,13 +988,14 @@ impl Plugin for MessageLogger {
                }
                entry.message = slim_json(&message, entry.message.as_deref());
                entry.changes = changes.clone();
+               gone.retain(|id| entry.attachments.iter().any(|kept| kept.id == *id));
+               entry.removed_attachments = gone;
             });
             if old.is_some() {
-               HISTORY.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(Some(id));
-                  }
-               });
+               invalidate(&HISTORY, Some(id));
+            }
+            if !removed.is_empty() {
+               invalidate(&MEDIA, Some(id));
             }
             if changed {
                save();
@@ -1064,6 +1103,27 @@ impl Plugin for MessageLogger {
          },
          _ => None,
       }
+   }
+
+   fn decorate_message(tag: Hook, id: Snowflake) -> Option<MessageDecoration> {
+      if tag != Hook::Media {
+         return None;
+      }
+      bind(current_user());
+      let options = Options::load();
+      STATE.with_borrow(|state| {
+         let entry = state
+            .seen
+            .get(&id)
+            .filter(|entry| !excluded_entry(&options, entry, state.account))?;
+         let grayscale_media = entry.deleted_at.is_some();
+         let grayscale_attachments =
+            if options.keep_attachments { entry.removed_attachments.clone() } else { Vec::new() };
+         (grayscale_media || !grayscale_attachments.is_empty()).then_some(MessageDecoration {
+            grayscale_media,
+            grayscale_attachments,
+         })
+      })
    }
 
    async fn discord_rewrite_response(
@@ -1184,17 +1244,14 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::KeepAttachments => invalidate(&MEDIA, None),
          OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
          | OptionsKey::IgnoreGuilds => {
-            for decorator in [&HISTORY, &DELETED] {
-               decorator.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(None);
-                  }
-               });
+            for decorator in [&HISTORY, &DELETED, &MEDIA] {
+               invalidate(decorator, None);
             }
          },
          _ => {},
