@@ -64,6 +64,7 @@ pub mod wasm;
 pub use platform::{
    Align,
    BannerPicture,
+   BodyStyle,
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
@@ -77,6 +78,8 @@ pub use platform::{
    Look,
    LookError,
    MenuEntry,
+   MessageBody,
+   MessageVersion,
    MountSlot,
    Notice,
    PageEvent,
@@ -574,6 +577,13 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
 #[must_use]
 pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
    wasm::decorations::render(decoration, id)
+}
+
+/// What the first `message-body` decorator with an answer changes in message
+/// `id`'s body. Blocks on each plugin, so call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_message_body(id: u64) -> Option<MessageBody> {
+   wasm::decorations::render_body(id)
 }
 
 /// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so

@@ -229,6 +229,7 @@ interface ui {
    /// tag gets `dismissed` when the user closes it.
    open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
+   /// `message-body` asks `message-body-handler.render-body` instead of `ui-handler.render`.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
@@ -298,4 +299,37 @@ interface ui-handler {
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
    /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+/// What a `message-body` decorator changes in a message's own body, asked per message id. Kept
+/// apart from `ui-handler` so plugins built before it still load.
+interface message-body-handler {
+   use types.{snowflake};
+
+   /// An earlier version of a message.
+   record message-version {
+      content: string,
+      /// When this version was replaced, in ms since the Unix epoch, which its "(edited)" label
+      /// shows on hover.
+      edited-at: u64,
+   }
+
+   enum body-style {
+      normal,
+      /// The body's text in red, the author's name left alone.
+      deleted-text,
+      /// A red wash over the row, the text in its own colors.
+      deleted-overlay,
+   }
+
+   record message-body {
+      /// Drawn above the current content, oldest first, dimmed, each followed by an "(edited)"
+      /// label.
+      versions: list<message-version>,
+      style: body-style,
+   }
+
+   /// Runs off Discord's UI threads but blocks a drawing worker, like `ui-handler.render`, and
+   /// is asked again after `decorator.invalidate`. The first plugin with an answer wins.
+   render-body: func(tag: u32, id: snowflake) -> option<message-body>;
 }

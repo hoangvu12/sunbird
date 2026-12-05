@@ -191,6 +191,35 @@ pub enum Decoration {
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
    ProfileSection,
+   /// A message's own body, its earlier versions and style, by message id.
+   MessageBody,
+}
+
+/// An earlier version of a message, and when it was replaced in ms since the
+/// Unix epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageVersion {
+   pub content:   String,
+   pub edited_at: u64,
+}
+
+/// How a message's body is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyStyle {
+   #[default]
+   Normal,
+   /// Its text in red.
+   DeletedText,
+   /// A red wash over its row.
+   DeletedOverlay,
+}
+
+/// What a `message-body` decorator changes in a message's body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageBody {
+   /// Oldest first.
+   pub versions: Vec<MessageVersion>,
+   pub style:    BodyStyle,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show

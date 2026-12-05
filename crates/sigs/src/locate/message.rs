@@ -300,6 +300,142 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    })
 }
 
+/// What the body builder makes its own nodes with, for nodes added beside the
+/// ones it returns.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BodyNodes {
+   /// `flex(node) -> node`, then `flex_col(node) -> node`, which make the
+   /// builder's root a column.
+   pub column:         [usize; 2],
+   /// `edited_label(tooltip: &mut String, label: &mut String, context) ->
+   /// node`, Discord's small `(edited)` label showing `tooltip` on hover. Both
+   /// strings move in.
+   pub edited_label:   usize,
+   /// `config + context_offset` holds the label's `context`.
+   pub context_offset: usize,
+   /// The integer arguments the builder reads, which its detour forwards.
+   pub arity:          Option<usize>,
+}
+
+/// Locates [`BodyNodes`] in `body`'s builder.
+pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
+   const HEAD: usize = 0x60;
+   let func = ix.func(body.func)?;
+   let flat = func.flat_steps();
+   let config = ix.isa.arg(1).ok_or("no second argument register")?;
+   let third = ix.isa.arg(2).ok_or("no third argument register")?;
+
+   let calls = flat
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Call(target) => Some(target),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   let column = calls
+      .windows(2)
+      .find_map(|pair| {
+         let first = style_flag(ix, pair[0])?;
+         let second = style_flag(ix, pair[1])?;
+         (first == second && pair[0] != pair[1]).then_some([pair[0], pair[1]])
+      })
+      .ok_or("the body builder sets no column on its root")?;
+
+   let templates = ix.text(b"\x0fmessage-edited-");
+   let template = flat
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if templates.contains(&target)))
+      .ok_or("the body builder loads no message-edited- template")?;
+   let branch = flat[..template]
+      .iter()
+      .rposition(|step| matches!(step.op, Op::Branch(_)))
+      .ok_or("no branch before the message-edited- template")?;
+   let edited_label = flat[branch..template]
+      .iter()
+      .find_map(|step| match step.op {
+         Op::Call(target) => Some(target),
+         _ => None,
+      })
+      .ok_or("no call before the message-edited- template")?;
+   let label = ix.func(edited_label)?;
+   if label.calls().len() != 2 || super::stack_arity(ix, &label).is_some() {
+      return Err(format!("{edited_label:#x} is no edited label builder"));
+   }
+   let mut uses_context = false;
+   flow::follow(ix.isa, &label.steps(), third, |step, holds| {
+      if let Op::Offset { base, .. } | Op::Load { base, .. } = step.op {
+         uses_context |= holds(base);
+      }
+   });
+   if !uses_context {
+      return Err(format!("the edited label builder {edited_label:#x} ignores its context"));
+   }
+
+   let head = &flat[..flat.len().min(HEAD)];
+   let mut loads = Vec::new();
+   flow::follow(ix.isa, head, config, |step, holds| {
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+         && (0x40..0x400).contains(&offset)
+      {
+         loads.push((step.at, reg, offset));
+      }
+   });
+   let contexts = loads
+      .into_iter()
+      .filter(|&(at, reg, _)| {
+         let Some(from) = flat.iter().position(|step| step.at == at) else {
+            return false;
+         };
+         let mut passed = false;
+         flow::follow(ix.isa, &flat[from + 1..], reg, |step, holds| {
+            passed |= matches!(step.op, Op::Call(_)) && holds(third);
+         });
+         passed
+      })
+      .map(|(_, _, offset)| offset)
+      .collect::<Vec<_>>();
+   let &[context] = contexts.as_slice() else {
+      return Err(format!("edited label contexts: {contexts:x?}"));
+   };
+   Ok(BodyNodes {
+      column,
+      edited_label,
+      context_offset: usize::try_from(context).map_err(|_| "negative edited label context")?,
+      arity: super::stack_arity(ix, &func),
+   })
+}
+
+fn style_flag(ix: &Index<'_>, func: usize) -> Option<usize> {
+   const MOST: usize = 0x40;
+   let func = ix.func(func).ok()?;
+   if func.size() > MOST {
+      return None;
+   }
+   let [style] = func.calls()[..] else {
+      return None;
+   };
+   func
+      .steps()
+      .iter()
+      .any(|step| {
+         matches!(
+            step.op,
+            Op::Store {
+               value: crate::index::Value::Imm(1),
+               size: 1,
+               ..
+            }
+         )
+      })
+      .then_some(style)
+}
+
 /// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
 /// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]

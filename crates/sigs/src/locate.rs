@@ -826,6 +826,20 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message body nodes",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("arm64 draws no earlier versions".to_owned());
+         }
+         message::message_row(ix)
+            .and_then(|row| message::message_body(ix, row.func))
+            .and_then(|body| message::body_nodes(ix, &body))
+            .map(|nodes| format!("{nodes:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "settings label",
       families: DESKTOP,
       run:      |ix| {

@@ -17,12 +17,17 @@ use wasmtime::component::Resource;
 use crate::{
    Decoration,
    Glyph,
+   MessageBody,
+   MessageVersion,
    Piece,
    Rendered,
    WasmDecorator,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::message_body_handler::BodyStyle,
+         sunbird::plugin::ui,
+      },
       lock,
       session::Session,
    },
@@ -37,7 +42,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static COUNTS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -49,6 +54,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ChannelEnd => 5,
       Decoration::ServerTooltip => 6,
       Decoration::ProfileSection => 7,
+      Decoration::MessageBody => 8,
    }
 }
 
@@ -64,6 +70,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "message-body" => Decoration::MessageBody,
       _ => return None,
    })
 }
@@ -192,6 +199,49 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       priority,
       pieces,
       tint: rendered.tint,
+   })
+}
+
+/// What the first `message-body` decorator by priority with an answer
+/// changes in message `id`'s body.
+#[must_use]
+pub fn render_body(id: u64) -> Option<MessageBody> {
+   let mut decorators = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == Decoration::MessageBody)
+      .map(|registration| {
+         (
+            registration.decorator.priority,
+            registration.session.clone(),
+            registration.tag,
+         )
+      })
+      .collect::<Vec<_>>();
+   decorators.sort_by_key(|&(priority, ..)| priority);
+   decorators.into_iter().find_map(|(_, session, tag)| {
+      let body = session.upgrade()?.blocking(async |accessor, exports| {
+         match exports.message_body.as_ref() {
+            Some(handler) => handler.call_render_body(accessor, tag, id).await,
+            None => Ok(None),
+         }
+      })??;
+      Some(MessageBody {
+         versions: body
+            .versions
+            .into_iter()
+            .map(|version| {
+               MessageVersion {
+                  content:   version.content,
+                  edited_at: version.edited_at,
+               }
+            })
+            .collect(),
+         style:    match body.style {
+            BodyStyle::Normal => crate::BodyStyle::Normal,
+            BodyStyle::DeletedText => crate::BodyStyle::DeletedText,
+            BodyStyle::DeletedOverlay => crate::BodyStyle::DeletedOverlay,
+         },
+      })
    })
 }
 

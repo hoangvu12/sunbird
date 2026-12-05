@@ -372,6 +372,30 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "message-body-handler",
+         grant:   None,
+         methods: &["render_body"],
+         items:   quote! {
+            /// What a `message-body` decorator changes in message `id`'s body.
+            fn render_body(
+               _tag: Tag,
+               _id: u64,
+            ) -> Option<#handlers::message_body_handler::MessageBody> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::message_body_handler::Guest for SunbirdExports {
+               fn render_body(
+                  tag: u32,
+                  id: u64,
+               ) -> Option<#handlers::message_body_handler::MessageBody> {
+                  <#ty as Plugin>::render_body(Tag::try_from(tag).ok()?, id)
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

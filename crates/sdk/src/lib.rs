@@ -172,5 +172,8 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// A message's own body, its earlier versions and style, through `Plugin::render_body`
+      /// on Desktop. The id is the message's.
+      MessageBody = "message-body",
    }
 }
