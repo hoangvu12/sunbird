@@ -384,13 +384,37 @@ fn check(
                   format!("slot +{:#x}, initializer {init}", hover.slot)
                }),
          );
+         let img = layouts
+            .as_ref()
+            .map_err(|_| "needs the layouts".to_owned())
+            .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size));
+         report("img builders", img.as_ref().map(|img| format!("{img:x?}")).map_err(Clone::clone));
          report(
-            "img builders",
-            layouts
+            "media paint",
+            gpui
                .as_ref()
-               .map_err(|_| "needs the layouts".to_owned())
-               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
-               .map(|img| format!("{img:x?}")),
+               .map_err(|_| "needs the builders".to_owned())
+               .and_then(|gpui| {
+                  let img = img.as_ref().map_err(|_| "needs the img builders".to_owned())?;
+                  let found = locate::media::media_paint(ix, gpui.div_into_any, img)?;
+                  let arity = ix
+                     .func(found.paint_image)
+                     .ok()
+                     .and_then(|func| locate::stack_arity(ix, &func));
+                  if arity != Some(locate::media::PAINT_IMAGE_ARGS) {
+                     return Err(format!("paint_image reads {arity:?} arguments"));
+                  }
+                  for vtable in [found.div, found.img] {
+                     let paint = image
+                        .read_usize(vtable.table + vtable.paint)
+                        .ok_or("a paint slot is unreadable")?;
+                     let stack = ix.func(paint).ok().and_then(|func| locate::stack_arity(ix, &func));
+                     if stack.is_some() {
+                        return Err(format!("paint {paint:#x} reads {stack:?} arguments"));
+                     }
+                  }
+                  Ok(format!("{found:x?}"))
+               }),
          );
          report(
             "icon names",
