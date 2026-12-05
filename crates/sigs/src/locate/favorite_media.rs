@@ -502,6 +502,47 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
       })
 }
 
+/// Locates the attachment tile builder's call that adds a tile's hover
+/// toolbar.
+///
+/// The call follows its call to `render` and takes `(tile, tag, value,
+/// &message, cx) -> tile`, a thunk to the helper keyed `attachments:media`,
+/// which adds the toolbar only when `tag` is 1.
+pub fn media_toolbar_call(ix: &Index<'_>, render: usize) -> Found<usize> {
+   let adder = ix
+      .literal(b"attachments:media")
+      .one("media toolbar adder")?;
+   let tag = ix.isa.arg(1).ok_or("no second argument register")?;
+   if !adder.steps().iter().any(|s| {
+      matches!(s.op, Op::CmpMem { base, offset: 0, value: 1, .. } if base == tag)
+   }) {
+      return Err("the media toolbar adder does not test its tag".to_owned());
+   }
+   let thunk_at = crate::one("media toolbar adder calls", &ix.call_sites(adder.start))?;
+   let thunk = ix
+      .function(thunk_at)
+      .ok_or("the media toolbar adder's caller is not a function")?;
+   let expected = match ix.isa {
+      Isa::X86_64 { win64: true } => Some(5),
+      _ => None,
+   };
+   if locate::stack_arity(ix, &thunk) != expected {
+      return Err(format!("the media toolbar thunk {:#x} changed arguments", thunk.start));
+   }
+   let site = crate::one("media toolbar thunk calls", &ix.call_sites(thunk.start))?;
+   let builder = ix
+      .function(site)
+      .ok_or("the media toolbar call is not in a function")?;
+   if !builder
+      .calls_at()
+      .into_iter()
+      .any(|(at, callee)| callee == render && at < site)
+   {
+      return Err("the media toolbar call does not follow the attachment renderer".to_owned());
+   }
+   Ok(site)
+}
+
 /// The selector `(out, window, metadata, id, format, allowed, selected,
 /// context)` draws nothing unless `format` is the GIF one it compares with,
 /// returns an empty accessory for null metadata, and otherwise hands its

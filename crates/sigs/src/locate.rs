@@ -1207,6 +1207,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "media toolbar call",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = favorite_media::favorite_media(ix)?;
+         Ok(format!("{:#x}", favorite_media::media_toolbar_call(ix, found.render)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "avatar viewer",
       families: DESKTOP,
       run:      |ix| {

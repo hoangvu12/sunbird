@@ -192,10 +192,19 @@ type ComponentFn = unsafe extern "C" fn(
 ) -> *mut u8;
 type NodeNewFn = unsafe extern "C" fn() -> usize;
 type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
+type ToolbarFn = unsafe extern "C" fn(
+   tile: usize,
+   tag: usize,
+   value: usize,
+   message: usize,
+   cx: usize,
+) -> usize;
 
 const POSITION_ABSOLUTE: u8 = 1;
 const OPENS: u64 = 0;
 const CLOSES: u64 = 1;
+const TOOLBAR: usize = 1;
+const NO_TOOLBAR: usize = 0;
 
 static COMPONENT: OnceLock<PosterStar> = OnceLock::new();
 static BRACKET_VTABLE: RcFnVtbl = RcFnVtbl::for_u64(call_bracket as *const c_void);
@@ -204,6 +213,7 @@ static FOUND: OnceLock<Found> = OnceLock::new();
 static PAINT_IMAGE: OnceLock<PaintImageFn> = OnceLock::new();
 static DIV_PAINT: OnceLock<PaintFn> = OnceLock::new();
 static IMG_PAINT: OnceLock<PaintFn> = OnceLock::new();
+static ADD_TOOLBAR: OnceLock<ToolbarFn> = OnceLock::new();
 
 thread_local! {
    static SCOPE: RefCell<Option<Arc<Row>>> = const { RefCell::new(None) };
@@ -214,6 +224,7 @@ thread_local! {
       const { RefCell::new(VecDeque::new()) };
    static PAINTED: RefCell<Vec<Painted>> = const { RefCell::new(Vec::new()) };
    static REMOVED_DEPTH: Cell<usize> = const { Cell::new(0) };
+   static SKIP_TOOLBAR_OF: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 const MAX_WRAPPED: usize = 512;
@@ -323,6 +334,7 @@ fn trace_removed(row: &Row, painted: &[Painted]) {
 }
 
 pub fn bracket_removed(attachment: usize, url: &[u8], index: usize) -> usize {
+   SKIP_TOOLBAR_OF.set(None);
    let message = crate::accessories::current_rendering_message_id();
    let Some(marks) = crate::message_decoration::of(message)
       .filter(|marks| !marks.grayscale_attachments.is_empty())
@@ -340,6 +352,7 @@ pub fn bracket_removed(attachment: usize, url: &[u8], index: usize) -> usize {
       });
       return attachment;
    }
+   SKIP_TOOLBAR_OF.set(Some(index));
    // SAFETY: the renderer just made `attachment` on this thread.
    match unsafe { bracket(attachment, index) } {
       Ok(attachment) => {
@@ -351,6 +364,26 @@ pub fn bracket_removed(attachment: usize, url: &[u8], index: usize) -> usize {
          attachment
       },
    }
+}
+
+extern "C" fn add_toolbar(
+   tile: usize,
+   tag: usize,
+   value: usize,
+   message: usize,
+   cx: usize,
+) -> usize {
+   let tag = match SKIP_TOOLBAR_OF.take() {
+      Some(index) if tag == TOOLBAR => {
+         let id = crate::accessories::current_rendering_message_id();
+         trace("media toolbar", id, || format!("attachment {index} gets no hover toolbar"));
+         NO_TOOLBAR
+      },
+      _ => tag,
+   };
+   // SAFETY: Discord's arguments, the tag only ever changed to one that adds
+   // no toolbar.
+   unsafe { ADD_TOOLBAR.wait()(tile, tag, value, message, cx) }
 }
 
 /// # Safety
@@ -638,6 +671,18 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          }
       },
       Err(err) => log::warn!("desktop media: {err}, removed attachments stay in color"),
+   }
+   match crate::located::MEDIA_TOOLBAR_CALL.get(ix) {
+      Ok(site) => {
+         // SAFETY: runs from `prepare` before Discord's threads; the locator
+         // checked the call's five arguments, which the detour forwards.
+         if let Some(orig) = unsafe {
+            crate::hook_call(image, site, add_toolbar as *const () as usize, "media toolbar")
+         } {
+            let _ = ADD_TOOLBAR.set(orig);
+         }
+      },
+      Err(err) => log::warn!("desktop media: {err}, removed attachments keep their toolbar"),
    }
    let _ = FOUND.set(Found {
       div_table: found.div.table,

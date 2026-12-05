@@ -298,6 +298,10 @@ pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
    });
+pub static MEDIA_TOOLBAR_CALL: Locator<usize> =
+   Locator::new("favorite_media::media_toolbar_call", |ix| {
+      favorite_media::media_toolbar_call(ix, FAVORITE_MEDIA.get(ix)?.render)
+   });
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
