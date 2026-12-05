@@ -283,6 +283,9 @@ interface ui {
    /// A dialog titled `title` with a bar of `tabs` and the picked tab's content under it,
    /// `selected` picked first, like Discord's message edit history. Desktop only.
    open-tabs: func(title: string, tabs: list<tab>, selected: u32) -> result<_, ui-error>;
+   /// `at-ms` (Unix milliseconds) as Discord shows a message's time of day, like `5:16 PM`, in the
+   /// user's time zone where the platform knows it and in UTC elsewhere.
+   time-of-day: func(at-ms: u64) -> string;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.

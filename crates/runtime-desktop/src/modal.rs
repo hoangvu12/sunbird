@@ -79,6 +79,7 @@ use phoenix_sigs::{
 };
 
 use crate::{
+   bodies::markdown::Piece,
    gpui::{
       self,
       BtnSize,
@@ -3324,14 +3325,38 @@ fn tabs_block(
    Some(block)
 }
 
-/// `markdown` drawn as a message's content: plain text, until Discord's message
-/// markdown renderer is wired in here.
+/// `markdown` drawn the way a message draws it.
 fn message_content(markdown: &str) -> Option<RawDiv> {
-   let mut lines = gpui::v_stack(2.0)?;
-   for line in markdown.lines() {
-      lines = gpui::push_div(lines, plain_text_div(line, None, 16.0)?);
+   const FONT_PX: f32 = 16.0;
+   const ALIGN_BASELINE: u8 = 5;
+   let text = crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().text);
+   let colors = crate::bodies::MarkdownColors::of(text);
+   let mut flow = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut flow, |s| {
+      s.set(s.at.flex_wrap, FLEX_WRAP);
+      s.set(s.at.align_items, ALIGN_BASELINE);
+      s.length(s.at.size[0], W_FULL);
+   });
+   for piece in crate::bodies::markdown::pieces(markdown) {
+      let div = match piece {
+         Piece::Break => {
+            let mut line_break = gpui::raw_div()?;
+            gpui::style_div(&mut line_break, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.length(s.at.size[1], gpui_px(0.0));
+            });
+            line_break
+         },
+         Piece::Word(word, marks) => {
+            let argb = if marks.link { colors.link } else { text };
+            let mut div = plain_text_div(&word, Some(argb), FONT_PX)?;
+            gpui::style_div(&mut div, |s| crate::bodies::style_word(s, marks, colors.code));
+            div
+         },
+      };
+      flow = gpui::push_div(flow, div);
    }
-   Some(lines)
+   Some(flow)
 }
 
 /// What drawing a wasm page's tree needs at every node.
@@ -3782,12 +3807,18 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                ModalAction::PageButton(Arc::clone(&button.on_press)),
             ));
          }
-         footer.extend(footer_button(
-            "sunbird-modal-close",
-            "Close",
-            BtnVariant::Secondary,
-            ModalAction::Close,
-         ));
+         let tabbed = spec
+            .sections
+            .iter()
+            .any(|section| matches!(section, ModalSection::Tabs { .. }));
+         if !tabbed {
+            footer.extend(footer_button(
+               "sunbird-modal-close",
+               "Close",
+               BtnVariant::Secondary,
+               ModalAction::Close,
+            ));
+         }
          (spec.title, None, 3, body, footer)
       },
       Snapshot::Choice(spec) => {

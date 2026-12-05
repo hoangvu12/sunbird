@@ -71,6 +71,7 @@ use sunbird::plugin::{
       add_message_action_at,
       decorate,
       open_tabs,
+      time_of_day,
       toast,
       trim_message_rows,
    },
@@ -614,13 +615,6 @@ fn ensure_account() {
    }
 }
 
-fn clock(at: u64) -> String {
-   let secs = at / 1000;
-   let hour = (secs / 3600) % 24;
-   let minute = (secs / 60) % 60;
-   format!("{hour:02}:{minute:02}")
-}
-
 fn redraw(id: Option<u64>) {
    MESSAGE.with_borrow(|decorator| {
       if let Some(decorator) = decorator.as_ref() {
@@ -779,7 +773,7 @@ fn add_menus() -> Result<(), String> {
       at_end(
          Hook::ViewHistory,
          0,
-         row("View Edit History", Some("Pencil"), false),
+         row("View Edit History", Some("PaperClock"), false),
       )?,
       at_end(
          Hook::ToggleHighlight,
@@ -789,7 +783,7 @@ fn add_menus() -> Result<(), String> {
       at_end(
          Hook::ClearHistory,
          2,
-         row("Clear Message History", Some("Clock"), true),
+         row("Clear Message History", Some("ClockX"), true),
       )?,
    ];
    actions.extend(
@@ -828,12 +822,12 @@ fn history_tabs(id: u64, entry: &Entry) -> Vec<Tab> {
    let mut tabs = Vec::new();
    if entry.pre_edited {
       tabs.push(Tab {
-         label:       clock(sent),
+         label:       time_of_day(sent),
          content:     String::new(),
          unavailable: Some(UNLOGGED.to_owned()),
       });
    }
-   let label = |since: Option<u64>| since.map_or_else(|| "Earlier".to_owned(), clock);
+   let label = |since: Option<u64>| since.map_or_else(|| "Earlier".to_owned(), time_of_day);
    let mut current_since = (!entry.pre_edited).then_some(sent);
    for edit in entry.changes.iter().filter(|change| !change.removed) {
       tabs.push(Tab {

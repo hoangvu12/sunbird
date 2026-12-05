@@ -1399,6 +1399,10 @@ impl Platform for Desktop {
       Ok(())
    }
 
+   fn time_of_day(&self, at_ms: u64) -> String {
+      bodies::time_of_day(at_ms).unwrap_or_else(|| phoenix_runtime::utc_time_of_day(at_ms))
+   }
+
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
    }

@@ -661,6 +661,16 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "menu prepend",
+      families: DESKTOP,
+      run:      |ix| {
+         menu::message_context_menu(ix)
+            .and_then(|menu| menu::menu_prepend(ix, menu.build_fn))
+            .map(|site| format!("{site:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "channel menus",
       families: DESKTOP,
       run:      |ix| channel_menu::channel_menus(ix).map(|menus| format!("{menus:x?}")),

@@ -8,6 +8,7 @@
 //! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback.
 
 use std::{
+   cell::Cell,
    collections::{
       HashMap,
       VecDeque,
@@ -87,6 +88,8 @@ type WithIconFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u16) 
 type WithColorFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u8) -> *mut RawMenuItem;
 type VecPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
 type VecDropFn = unsafe extern "C" fn(*mut RawMenuVec);
+/// Moves `src`'s items onto the end of `dst`.
+type ExtendFn = unsafe extern "C" fn(dst: *mut RawMenuVec, src: *mut RawMenuVec);
 
 struct MenuSymbols {
    /// x86's [`BuildMenuFn`]; arm64 keeps its own in `arm64::ORIG`.
@@ -115,6 +118,12 @@ unsafe impl Send for MenuSymbols {}
 unsafe impl Sync for MenuSymbols {}
 
 static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
+static EXTEND: OnceLock<ExtendFn> = OnceLock::new();
+
+thread_local! {
+   /// The rows the menu just built keeps, for the rows its caller puts above.
+   static BUILT_KEPT: Cell<Option<KeptRows>> = const { Cell::new(None) };
+}
 
 /// Snapshot of one registered `phoenix.ui.addMessageAction` item, read on the
 /// GPUI thread when a message context menu opens.
@@ -566,6 +575,37 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.message_channel_offset,
       menu.layout,
    );
+   match crate::located::MENU_PREPEND.get(ix) {
+      // SAFETY: runs from `prepare` before Discord threads execute; the site
+      // calls `extend(dst, src)`, which the locator checked reads no stack
+      // argument.
+      Ok(site) => unsafe {
+         let extend = crate::hook_call::<ExtendFn>(
+            image,
+            site,
+            extend_detour as *const () as usize,
+            "desktop context menu",
+         );
+         if let Some(extend) = extend {
+            let _ = EXTEND.set(extend);
+            log::info!("desktop context menu: trimming the rows above the menu @ {site:#x}");
+         }
+      },
+      Err(err) => log::warn!("desktop context menu: {err}, keeping the rows above the menu"),
+   }
+}
+
+unsafe extern "C" fn extend_detour(above: *mut RawMenuVec, built: *mut RawMenuVec) {
+   let Some(extend) = EXTEND.get() else {
+      return;
+   };
+   if let (Some(kept), Some(syms)) = (BUILT_KEPT.take(), MENU_SYMS.get())
+      && !above.is_null()
+   {
+      let _ = std::panic::catch_unwind(|| trim_rows(syms, above, &kept));
+   }
+   // SAFETY: the call's own arguments, forwarded.
+   unsafe { extend(above, built) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -582,6 +622,7 @@ unsafe extern "C" fn build_context_menu_detour(
    let Some(syms) = MENU_SYMS.get() else {
       return sret;
    };
+   BUILT_KEPT.set(None);
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
@@ -638,11 +679,9 @@ unsafe extern "C" fn build_context_menu_detour(
    }
    let _ = std::panic::catch_unwind(|| {
       if TRIMMING.load(Ordering::Acquire) {
-         trim_rows(
-            syms,
-            sret,
-            &kept_rows(Surface::Menu, message_id, channel_id),
-         );
+         let kept = kept_rows(Surface::Menu, message_id, channel_id);
+         trim_rows(syms, sret, &kept);
+         BUILT_KEPT.set(Some(kept));
       }
       if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
          append_plugin_actions(syms, sret, message_id, channel_id);

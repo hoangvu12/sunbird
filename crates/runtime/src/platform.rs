@@ -489,6 +489,24 @@ impl KeptRows {
    }
 }
 
+/// `hour` and `minute` as Discord shows a message's time of day, like
+/// `5:16 PM`.
+#[must_use]
+pub fn time_of_day(hour: u64, minute: u64) -> String {
+   let hour12 = match hour % 12 {
+      0 => 12,
+      hour => hour,
+   };
+   format!("{hour12}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
+/// [`time_of_day`] of `at_ms` in UTC.
+#[must_use]
+pub fn utc_time_of_day(at_ms: u64) -> String {
+   let minutes = at_ms / 60_000;
+   time_of_day(minutes / 60 % 24, minutes % 60)
+}
+
 /// One tab of [`Platform::open_tabs`].
 #[derive(Clone, Debug)]
 pub struct TabSpec {
@@ -854,6 +872,11 @@ pub trait Platform: Sync {
    /// Opens a dialog of `tabs` with `selected` picked.
    fn open_tabs(&self, _title: &str, _tabs: &[TabSpec], _selected: usize) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// [`time_of_day`] of `at_ms` in the user's time zone.
+   fn time_of_day(&self, at_ms: u64) -> String {
+      utc_time_of_day(at_ms)
    }
 
    fn action_removed(&self, _action: &WasmAction) {}

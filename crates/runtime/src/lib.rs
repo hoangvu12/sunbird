@@ -107,6 +107,8 @@ pub use platform::{
    WasmAction,
    WasmDecorator,
    WasmTab,
+   time_of_day,
+   utc_time_of_day,
 };
 
 pub use plugin_platform::PluginPlatform;

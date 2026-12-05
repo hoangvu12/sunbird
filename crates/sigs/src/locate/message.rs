@@ -300,32 +300,27 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    })
 }
 
-/// What the body builder makes its own nodes with, and its call drawing the
-/// message's content under the header.
+/// What the body builder makes its own nodes with, and where it makes its
+/// root.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyNodes {
    /// `flex(node) -> node`, then `flex_col(node) -> node`, which make the
    /// builder's root a column.
-   pub column:        [usize; 2],
+   pub column:       [usize; 2],
+   /// The builder's call to `flex_col` making its root, before the root has
+   /// any child.
+   pub root:         usize,
    /// `style_mut(&mut node) -> &mut StyleRefinement`, which both column
    /// setters write through.
-   pub style_mut:     usize,
+   pub style_mut:    usize,
    /// `edited_label(tooltip: &mut String, label: &mut String, context) ->
    /// node`, Discord's small `(edited)` label showing `tooltip` on hover. Both
    /// strings move in.
-   pub edited_label:  usize,
-   /// The builder's own call to `content(message, _, context, ..) ->
-   /// Option<node>`, its third argument the label's context.
-   pub content:       usize,
-   /// The calls to the same `content` in the layouts the builder hands
-   /// some messages to, whose third argument is not the context.
-   pub inner_content: Vec<usize>,
+   pub edited_label: usize,
    /// Where the builder's config keeps the label's context.
-   pub context:       usize,
-   /// The integer arguments `content` reads.
-   pub content_arity: Option<usize>,
+   pub context:      usize,
    /// The integer arguments the builder reads, which its detour forwards.
-   pub arity:         Option<usize>,
+   pub arity:        Option<usize>,
 }
 
 /// Locates [`BodyNodes`] in `body`'s builder.
@@ -339,18 +334,22 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
    let calls = flat
       .iter()
       .filter_map(|step| match step.op {
-         Op::Call(target) => Some(target),
+         Op::Call(target) => Some((step.at, target)),
          _ => None,
       })
       .collect::<Vec<_>>();
-   let (column, style_mut) = calls
+   let (column, root, style_mut) = calls
       .windows(2)
       .find_map(|pair| {
-         let first = style_flag(ix, pair[0])?;
-         let second = style_flag(ix, pair[1])?;
-         (first == second && pair[0] != pair[1]).then_some(([pair[0], pair[1]], first))
+         let [(_, flex), (root, flex_col)] = [pair[0], pair[1]];
+         let first = style_flag(ix, flex)?;
+         let second = style_flag(ix, flex_col)?;
+         (first == second && flex != flex_col).then_some(([flex, flex_col], root, first))
       })
       .ok_or("the body builder sets no column on its root")?;
+   if super::stack_arity(ix, &ix.func(column[1])?).is_some() {
+      return Err(format!("{:#x} reads stack arguments", column[1]));
+   }
 
    let templates = ix.text(b"\x0fmessage-edited-");
    let template = flat
@@ -403,43 +402,28 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
          let from = flat.iter().position(|step| step.at == at)?;
          let mut first = None;
          flow::follow(ix.isa, &flat[from + 1..], reg, |step, holds| {
-            if let Op::Call(target) = step.op
+            if let Op::Call(_) = step.op
                && first.is_none()
                && step.at > label_site
                && holds(third)
             {
-               first = Some((step.at, target, offset));
+               first = Some((step.at, offset));
             }
          });
          first
       })
       .collect::<Vec<_>>();
-   let &[(content, target, context_offset)] = contents.as_slice() else {
+   let &[(_, context_offset)] = contents.as_slice() else {
       return Err(format!("content calls taking the label's context: {contents:x?}"));
    };
    Ok(BodyNodes {
       column,
+      root,
       style_mut,
       edited_label,
-      content,
-      inner_content: layout_calls(ix, &func, target),
       context: usize::try_from(context_offset).map_err(|_| "negative context offset")?,
-      content_arity: super::stack_arity(ix, &ix.func(target)?),
       arity: super::stack_arity(ix, &func),
    })
-}
-
-/// The calls to `target` in the functions `builder` calls.
-fn layout_calls(ix: &Index<'_>, builder: &Func<'_>, target: usize) -> Vec<usize> {
-   let layouts = builder.calls();
-   ix.call_sites(target)
-      .into_iter()
-      .filter(|&site| {
-         ix.function(site).is_some_and(|caller| {
-            caller.start != builder.start && layouts.contains(&caller.start)
-         })
-      })
-      .collect()
 }
 
 fn style_flag(ix: &Index<'_>, func: usize) -> Option<usize> {

@@ -2364,6 +2364,13 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn time_of_day(&mut self, at_ms: u64) -> String {
+      crate::platform().map_or_else(
+         || crate::utc_time_of_day(at_ms),
+         |platform| platform.time_of_day(at_ms),
+      )
+   }
+
    fn current_place(&mut self) -> Place {
       place_here()
    }

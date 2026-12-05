@@ -1,7 +1,7 @@
 //! Discord builds a message's body from markup it parsed when the row's view
 //! data was made, so its renderer can't draw another string.
 
-mod markdown;
+pub mod markdown;
 
 use std::{
    cell::Cell,
@@ -50,7 +50,6 @@ const FLEX_WRAP: u8 = 1;
 const ALIGN_BASELINE: u8 = 5;
 const EDITED: &str = "(edited)";
 const MAX_VERSIONS: usize = 50;
-const CONTENT_ARGS: usize = 10;
 
 type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
 type NodeFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -63,18 +62,6 @@ type PushTextFn = unsafe extern "C" fn(*mut c_void, *mut SharedString) -> *mut c
 type StyleMutFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 /// Moves both strings in.
 type EditedLabelFn = unsafe extern "C" fn(*mut RawVec, *mut RawVec, *const c_void) -> *mut c_void;
-type ContentFn = unsafe extern "C" fn(
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-) -> *mut c_void;
 
 struct Nodes {
    new:          NodeNewFn,
@@ -88,7 +75,7 @@ struct Nodes {
 }
 
 static NODES: OnceLock<Nodes> = OnceLock::new();
-static CONTENT: OnceLock<ContentFn> = OnceLock::new();
+static ROOT: OnceLock<NodeFn> = OnceLock::new();
 static CONTEXT_OFFSET: OnceLock<usize> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -104,7 +91,7 @@ thread_local! {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let (nodes, sites, context_offset) = match locate(ix) {
+   let (nodes, root, context_offset) = match locate(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop bodies: {err}, drawing no earlier versions");
@@ -115,36 +102,24 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    let _ = CONTEXT_OFFSET.set(context_offset);
-   for site in sites {
-      // SAFETY: runs from `prepare` before Discord's threads reach the
-      // builder; every site calls the same `content`, whose arguments the
-      // locator counted and the detour takes.
-      let content = unsafe {
-         crate::hook_call::<ContentFn>(
-            image,
-            site,
-            content_detour as *const () as usize,
-            "desktop bodies",
-         )
-      };
-      if let Some(content) = content {
-         let _ = CONTENT.set(content);
-         log::info!(
-            "desktop bodies: earlier versions drawn above the content called @ {site:#x}"
-         );
-      }
+   // SAFETY: runs from `prepare` before Discord's threads reach the builder;
+   // the site calls `flex_col(node) -> node`, which the locator checked reads
+   // no stack argument.
+   let flex_col = unsafe {
+      crate::hook_call::<NodeFn>(image, root, root_detour as *const () as usize, "desktop bodies")
+   };
+   if let Some(flex_col) = flex_col {
+      let _ = ROOT.set(flex_col);
+      log::info!("desktop bodies: earlier versions drawn first in the root made @ {root:#x}");
    }
 }
 
-fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, Vec<usize>, usize), String> {
+fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize, usize), String> {
    let row = crate::located::MESSAGE_ROW.get(ix)?;
    let body = crate::located::get("message::message_body", || {
       message::message_body(ix, row.func)
    })?;
    let found = crate::located::get("message::body_nodes", || message::body_nodes(ix, &body))?;
-   if found.content_arity.is_none_or(|arity| arity > CONTENT_ARGS) {
-      return Err(format!("the content call reads {:?} arguments", found.content_arity));
-   }
    let header = crate::located::get("header::message_header", || header::message_header(ix))?;
    let text = crate::located::get("header::node_text", || header::node_text(ix, &header))?;
    // SAFETY: decoded from Discord's own calls with these signatures: nothing;
@@ -163,9 +138,7 @@ fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, Vec<usize>, usiz
          edited_label: std::mem::transmute::<usize, EditedLabelFn>(found.edited_label),
       }
    };
-   let mut sites = vec![found.content];
-   sites.extend(found.inner_content);
-   Ok((nodes, sites, found.context))
+   Ok((nodes, found.root, found.context))
 }
 
 /// # Safety
@@ -197,33 +170,22 @@ pub unsafe fn building_with_versions<R>(
    out
 }
 
-unsafe extern "C" fn content_detour(
-   message: usize,
-   a1: usize,
-   a2: usize,
-   a3: usize,
-   s0: usize,
-   s1: usize,
-   s2: usize,
-   s3: usize,
-   s4: usize,
-   s5: usize,
-) -> *mut c_void {
-   let Some(original) = CONTENT.get() else {
+unsafe extern "C" fn root_detour(node: *mut c_void) -> *mut c_void {
+   let Some(flex_col) = ROOT.get() else {
       return std::ptr::null_mut();
    };
-   // SAFETY: the content call's own arguments, forwarded verbatim.
-   let drawn = unsafe { original(message, a1, a2, a3, s0, s1, s2, s3, s4, s5) };
+   // SAFETY: the call's own argument, forwarded.
+   let root = unsafe { flex_col(node) };
    let Some(rendering) = RENDERING.take() else {
-      crate::message_decoration::trace("content", 0, || "outside the body builder".to_owned());
-      return drawn;
+      crate::message_decoration::trace("root", 0, || "outside the body builder".to_owned());
+      return root;
    };
-   crate::message_decoration::trace("content", rendering.message_id, || {
-      format!("called, content null {}", drawn.is_null())
-   });
-   // SAFETY: runs inside the body builder, which made `drawn` and holds the
+   if root.is_null() {
+      return root;
+   }
+   // SAFETY: runs inside the body builder, which made `root` and holds the
    // context.
-   unsafe { versions_above(drawn, rendering) }
+   unsafe { versions_first(root, rendering) }
 }
 
 pub fn text_tint(message_id: u64) -> Option<u32> {
@@ -277,9 +239,9 @@ impl Palette {
 
 /// # Safety
 ///
-/// Runs inside the body builder, on Discord's render thread, where `drawn`
+/// Runs inside the body builder, on Discord's render thread, where `root`
 /// was just made and `rendering.context` is the label's context or null.
-unsafe fn versions_above(drawn: *mut c_void, rendering: Rendering) -> *mut c_void {
+unsafe fn versions_first(root: *mut c_void, rendering: Rendering) -> *mut c_void {
    let Rendering {
       message_id: id,
       context,
@@ -287,12 +249,12 @@ unsafe fn versions_above(drawn: *mut c_void, rendering: Rendering) -> *mut c_voi
    } = rendering;
    let Some(nodes) = NODES.get() else {
       crate::message_decoration::trace("versions", id, || "no node calls".to_owned());
-      return drawn;
+      return root;
    };
    let Some(found) = crate::message_decoration::of(id).filter(|found| !found.versions.is_empty())
    else {
       crate::message_decoration::trace("versions", id, || "none to draw".to_owned());
-      return drawn;
+      return root;
    };
    let deleted = found.style == MessageStyle::DeletedText;
    let palette = Palette::of(rendering.default_text_rgba.unwrap_or(FALLBACK_TEXT_RGBA), deleted);
@@ -302,7 +264,7 @@ unsafe fn versions_above(drawn: *mut c_void, rendering: Rendering) -> *mut c_voi
       let mut column = (nodes.flex_col)((nodes.flex)((nodes.new)()));
       if column.is_null() {
          crate::message_decoration::trace("versions", id, || "no column".to_owned());
-         return drawn;
+         return root;
       }
       let skip = found.versions.len().saturating_sub(MAX_VERSIONS);
       let mut lines = 0;
@@ -314,27 +276,19 @@ unsafe fn versions_above(drawn: *mut c_void, rendering: Rendering) -> *mut c_voi
          }
          if column.is_null() {
             crate::message_decoration::trace("versions", id, || "column lost".to_owned());
-            return drawn;
+            return root;
          }
       }
       crate::message_decoration::trace("versions", id, || {
-         format!(
-            "drew {lines} of {} lines above the content, content null {}",
-            found.versions.len() - skip,
-            drawn.is_null()
-         )
+         format!("drew {lines} of {} lines first", found.versions.len() - skip)
       });
-      if drawn.is_null() {
-         column
-      } else {
-         (nodes.child)(column, drawn)
-      }
+      (nodes.child)(root, column)
    }
 }
 
 /// # Safety
 ///
-/// As [`versions_above`].
+/// As [`versions_first`].
 unsafe fn version_line(
    nodes: &Nodes,
    version: &MessageVersion,
@@ -342,7 +296,7 @@ unsafe fn version_line(
    context: *const c_void,
    deleted: bool,
 ) -> *mut c_void {
-   // SAFETY: as `versions_above`. Texts are `Arc<str>`s on Discord's heap, and
+   // SAFETY: as `versions_first`. Texts are `Arc<str>`s on Discord's heap, and
    // the label's strings come from its allocator, all freed by Discord with
    // the nodes they move into.
    unsafe {
@@ -371,10 +325,6 @@ unsafe fn version_line(
       if line.is_null() || context.is_null() {
          return line;
       }
-      let gap = text_node(nodes, " ", palette.text_rgba);
-      if !gap.is_null() {
-         line = (nodes.child)(line, gap);
-      }
       let label = edited_label(nodes, version, palette, context, deleted);
       if line.is_null() || label.is_null() {
          line
@@ -389,7 +339,7 @@ unsafe fn version_line(
 ///
 /// # Safety
 ///
-/// As [`versions_above`]; `context` is the label's context.
+/// As [`versions_first`]; `context` is the label's context.
 unsafe fn edited_label(
    nodes: &Nodes,
    version: &MessageVersion,
@@ -398,7 +348,7 @@ unsafe fn edited_label(
    deleted: bool,
 ) -> *mut c_void {
    let tooltip = local_time(version.edited_at);
-   // SAFETY: as `versions_above`; both strings come from Discord's allocator
+   // SAFETY: as `versions_first`; both strings come from Discord's allocator
    // and move into the label.
    unsafe {
       let mut tooltip = host_vec(tooltip.as_ptr(), tooltip.len());
@@ -412,11 +362,48 @@ unsafe fn edited_label(
    }
 }
 
+/// The colors, `0xAARRGGBB`, message markdown draws links and code in on a
+/// theme whose text is `text_argb`.
+pub struct MarkdownColors {
+   pub link: u32,
+   pub code: u32,
+}
+
+impl MarkdownColors {
+   pub fn of(text_argb: u32) -> Self {
+      if is_dark_theme_text(argb_to_rgba(text_argb)) {
+         Self {
+            link: LINK_DARK_ARGB,
+            code: CODE_DARK_ARGB,
+         }
+      } else {
+         Self {
+            link: LINK_LIGHT_ARGB,
+            code: CODE_LIGHT_ARGB,
+         }
+      }
+   }
+}
+
+/// Styles a word of message markdown marked `marks`, on code blocks colored
+/// `code_argb`.
+pub fn style_word(s: &gpui::Style, marks: Marks, code_argb: u32) {
+   if let Some(weight) = s.at.font_weight.filter(|_| marks.bold) {
+      s.float(weight, BOLD_WEIGHT);
+   }
+   if marks.code {
+      s.solid_background(gpui::argb_to_hsla(code_argb));
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
+      s.pad_xy(3.0, 0.0);
+      s.shared_string(s.at.font_family, SharedString::from_static(CODE_FONT));
+   }
+}
+
 /// # Safety
 ///
-/// As [`versions_above`].
+/// As [`versions_first`].
 unsafe fn piece_node(nodes: &Nodes, piece: &Piece, palette: &Palette) -> *mut c_void {
-   // SAFETY: as `versions_above`.
+   // SAFETY: as `versions_first`.
    unsafe {
       match piece {
          Piece::Break => {
@@ -430,17 +417,7 @@ unsafe fn piece_node(nodes: &Nodes, piece: &Piece, palette: &Palette) -> *mut c_
          Piece::Word(text, marks) => {
             let mut node = (nodes.color)((nodes.new)(), palette.of_marks(*marks));
             if marks.bold || marks.code {
-               try_style(nodes, &mut node, |s| {
-                  if let Some(weight) = s.at.font_weight.filter(|_| marks.bold) {
-                     s.float(weight, BOLD_WEIGHT);
-                  }
-                  if marks.code {
-                     s.solid_background(gpui::argb_to_hsla(palette.code_argb));
-                     s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
-                     s.pad_xy(3.0, 0.0);
-                     s.shared_string(s.at.font_family, SharedString::from_static(CODE_FONT));
-                  }
-               });
+               try_style(nodes, &mut node, |s| style_word(s, *marks, palette.code_argb));
             }
             push_text(nodes, node, text)
          },
@@ -450,32 +427,24 @@ unsafe fn piece_node(nodes: &Nodes, piece: &Piece, palette: &Palette) -> *mut c_
 
 /// # Safety
 ///
-/// As [`versions_above`].
-unsafe fn text_node(nodes: &Nodes, text: &str, rgba: u32) -> *mut c_void {
-   // SAFETY: as `versions_above`.
-   unsafe { push_text(nodes, (nodes.color)((nodes.new)(), rgba), text) }
-}
-
-/// # Safety
-///
-/// As [`versions_above`].
+/// As [`versions_first`].
 unsafe fn push_text(nodes: &Nodes, node: *mut c_void, text: &str) -> *mut c_void {
    if node.is_null() {
       return node;
    }
    let mut text = SharedString::from_str(text);
-   // SAFETY: as `versions_above`; the text moves into the node.
+   // SAFETY: as `versions_first`; the text moves into the node.
    unsafe { (nodes.push)(node, &raw mut text) }
 }
 
 /// # Safety
 ///
-/// As [`versions_above`]; `node` is a live handle or null.
+/// As [`versions_first`]; `node` is a live handle or null.
 unsafe fn try_style(nodes: &Nodes, node: &mut *mut c_void, f: impl FnOnce(&gpui::Style)) -> bool {
    if node.is_null() || !gpui::located() {
       return false;
    }
-   // SAFETY: as `versions_above`; `style_mut` returns the node's live style.
+   // SAFETY: as `versions_first`; `style_mut` returns the node's live style.
    unsafe { gpui::try_style_refinement((nodes.style_mut)(node), f) }
 }
 
@@ -530,21 +499,21 @@ fn local_time(at_ms: u64) -> String {
    let Some(time) = local(at_ms) else {
       return String::new();
    };
-   let hour12 = match time.hour % 12 {
-      0 => 12,
-      hour => hour,
-   };
    format!(
-      "{}, {} {}, {} at {hour12}:{:02} {}",
+      "{}, {} {}, {} at {}",
       DAYS.get(usize::from(time.weekday_from_sunday)).unwrap_or(&""),
       MONTHS
          .get(usize::from(time.month_from_one.saturating_sub(1)))
          .unwrap_or(&""),
       time.day,
       time.year,
-      time.minute,
-      if time.hour < 12 { "AM" } else { "PM" },
+      phoenix_runtime::time_of_day(time.hour.into(), time.minute.into()),
    )
+}
+
+/// [`phoenix_runtime::time_of_day`] of `at_ms` in the user's time zone.
+pub fn time_of_day(at_ms: u64) -> Option<String> {
+   local(at_ms).map(|time| phoenix_runtime::time_of_day(time.hour.into(), time.minute.into()))
 }
 
 struct LocalTime {

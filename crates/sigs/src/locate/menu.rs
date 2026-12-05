@@ -818,6 +818,55 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
    })
 }
 
+/// The call after `build_fn` in a caller, `extend(dst, &mut built)`, that
+/// moves the menu's items onto the end of a `Vec<MenuItem>` the caller filled
+/// first, the quick reaction row.
+#[cfg(desktop_locators)]
+pub fn menu_prepend(ix: &Index<'_>, build_fn: usize) -> Found<usize> {
+   const AFTER: usize = 8;
+   const SMALL: usize = 0x80;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
+   let mut sites = Vec::new();
+   for call in ix.call_sites(build_fn) {
+      let Some(caller) = ix.function(call) else {
+         continue;
+      };
+      let steps = caller.flat_steps();
+      let Some(at) = steps.iter().position(|step| step.at == call) else {
+         continue;
+      };
+      let into = |reg: Reg, step: &Step| match step.op {
+         Op::Offset {
+            reg: to,
+            base,
+            offset,
+         } if to == reg => Some((base, offset)),
+         _ => None,
+      };
+      let Some(built) = steps[..at].iter().rev().find_map(|step| into(first, step)) else {
+         continue;
+      };
+      let mut src = None;
+      for step in steps[at + 1..].iter().take(AFTER) {
+         if let Some(offset) = into(second, step) {
+            src = Some(offset);
+         }
+         if let Op::Call(callee) = step.op {
+            let extends = ix.func(callee).is_ok_and(|func| {
+               func.size() <= SMALL && super::stack_arity(ix, &func).is_none()
+            });
+            if src == Some(built) && extends {
+               sites.push(step.at);
+            }
+            break;
+         }
+      }
+   }
+   one("call extending a menu with its items", &sites)
+}
+
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its
 /// name in this list.
 ///
