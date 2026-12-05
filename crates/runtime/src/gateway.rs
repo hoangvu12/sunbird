@@ -119,7 +119,13 @@ pub fn call_handler_through(handler: usize, trampoline: usize) {
 /// Events plugins fed Phoenix from outside a hook. They run on the store
 /// thread ahead of the next event Phoenix handles, since only a handler call
 /// carries the store.
-static QUEUE: Mutex<Vec<(EventId, String)>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
+
+struct Queued {
+   event:           EventId,
+   data:            String,
+   through_plugins: bool,
+}
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
 // identify (2) and resume (6) carry session creds, never expose them to plugins
@@ -428,35 +434,75 @@ pub fn listened(event: EventId) -> bool {
 /// Runs `data` through Phoenix's own handler for `event` ahead of the next
 /// event Phoenix handles.
 pub fn enqueue(event: EventId, data: String) {
+   push(Queued {
+      event,
+      data,
+      through_plugins: false,
+   });
+}
+
+/// Like [`enqueue`], but the event also runs every plugin's hooks first, as a
+/// real event from Discord would. For testing plugins from the console.
+pub fn simulate(event: EventId, data: String) {
+   push(Queued {
+      event,
+      data,
+      through_plugins: true,
+   });
+}
+
+fn push(queued: Queued) {
    QUEUE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push((event, data));
+      .push(queued);
    QUEUED.store(true, Ordering::Release);
 }
 
 fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; REST_WORDS]) {
    let queued = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(PoisonError::into_inner));
-   for (event, data) in queued {
+   for Queued {
+      event,
+      data,
+      through_plugins,
+   } in queued
+   {
       let name = &gateway.registry.entry(event).name;
-      let synthetic = GatewayEvent {
-         name: RawStr {
-            ptr: name.as_ptr(),
-            len: name.len(),
-         },
-         data: RawStr {
-            ptr: data.as_ptr(),
-            len: data.len(),
-         },
-         rest,
-      };
-      // SAFETY: `store` and `ctx` are the arguments of the handler call this
-      // runs inside, and the event borrows strings that outlive the call.
       let original = gateway.original(event);
-      if unsafe { original(store, &raw const synthetic, ctx) }.is(gateway.ok) {
+      let call = |data: &str| {
+         let synthetic = GatewayEvent {
+            name: RawStr {
+               ptr: name.as_ptr(),
+               len: name.len(),
+            },
+            data: RawStr {
+               ptr: data.as_ptr(),
+               len: data.len(),
+            },
+            rest,
+         };
+         // SAFETY: `store` and `ctx` are the arguments of the handler call this
+         // runs inside, and the event borrows strings that outlive the call.
+         unsafe { original(store, &raw const synthetic, ctx) }
+      };
+      let Some(state) = STATE.get().filter(|_| through_plugins && !IN_JS.get()) else {
+         if !call(&data).is(gateway.ok) {
+            log::warn!("Phoenix rejected a queued {name}");
+         }
          continue;
+      };
+      HANDLING.set(Some(Handling { rest, store, ctx }));
+      let (before, parsed) = before_all(state, event, name, &data);
+      let applied = match &before {
+         Before::Drop => None,
+         Before::Keep => Some(data.as_str()),
+         Before::Replace(json) => Some(json.as_str()),
+      };
+      if let Some(applied) = applied {
+         let ok = call(applied).is(gateway.ok);
+         after_all(state, event, name, applied, ok, parsed);
       }
-      log::warn!("Phoenix rejected a queued {name}");
+      HANDLING.set(None);
    }
 }
 

@@ -147,6 +147,15 @@ pub fn object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
    let native = Object::new(ctx.clone())?;
    native.set("base", format!("{:#x}", base()))?;
    native.set(
+      "simulate",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String, data: String| {
+         let event = phoenix_runtime::gateway::event(&name)
+            .ok_or_else(|| Exception::throw_type(&ctx, "no such gateway event"))?;
+         phoenix_runtime::gateway::simulate(event, data);
+         Ok::<_, rquickjs::Error>(())
+      })?,
+   )?;
+   native.set(
       "scan",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, pattern: String| {
          let image = image().ok_or_else(|| Exception::throw_internal(&ctx, "not started"))?;
