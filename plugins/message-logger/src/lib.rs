@@ -401,6 +401,10 @@ fn edited_timestamp(snapshot: &str) -> Option<String> {
    }
 }
 
+fn sent_at(snapshot: &str) -> Option<u64> {
+   iso_ms(&sunbird::plugin::json::Value::parse(snapshot)?.get("timestamp")?.text()?)
+}
+
 /// Milliseconds since the Unix epoch of an ISO 8601 time like Discord's
 /// `2026-12-05T11:41:23.123000+00:00`.
 fn iso_ms(text: &str) -> Option<u64> {
@@ -864,7 +868,11 @@ fn view_history(id: u64) {
 }
 
 fn history_tabs(id: u64, entry: &Entry) -> Vec<Tab> {
-   let sent = (id >> 22) + DISCORD_EPOCH_MS;
+   let sent = entry
+      .message
+      .as_deref()
+      .and_then(sent_at)
+      .unwrap_or((id >> 22) + DISCORD_EPOCH_MS);
    let mut tabs = Vec::new();
    if entry.pre_edited {
       tabs.push(Tab {

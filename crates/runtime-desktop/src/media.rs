@@ -20,14 +20,21 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::MessageDecoration;
+use phoenix_sigs::locate::favorite_media::{
+   POSTER_ELEMENT_CAP,
+   PosterStar,
+};
 
 use crate::{
    accessories::invalidate_discord_windows,
    gpui::{
       self,
       RawAnyElement,
+      RcFnVtbl,
+      Scratch,
       SharedString,
    },
+   message_decoration::trace,
 };
 
 /// `Window::paint_image(&mut self, bounds, clip, radii, data: Arc<RenderImage>,
@@ -169,9 +176,29 @@ fn looks_like_avatar(bounds: Bounds, Corners(radii): Corners) -> bool {
 struct Found {
    div_table:      usize,
    scoped_table:   usize,
+   opens_table:    usize,
+   closes_table:   usize,
    img_source:     usize,
    string_sources: [u64; 2],
 }
+
+type ComponentFn = unsafe extern "C" fn(
+   out: *mut u8,
+   key: *const u8,
+   len: usize,
+   rc: *mut gpui::RcInner,
+   vtable: *const RcFnVtbl,
+   fallback: usize,
+) -> *mut u8;
+type NodeNewFn = unsafe extern "C" fn() -> usize;
+type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
+
+const POSITION_ABSOLUTE: u8 = 1;
+const OPENS: u64 = 0;
+const CLOSES: u64 = 1;
+
+static COMPONENT: OnceLock<PosterStar> = OnceLock::new();
+static BRACKET_VTABLE: RcFnVtbl = RcFnVtbl::for_u64(call_bracket as *const c_void);
 
 static FOUND: OnceLock<Found> = OnceLock::new();
 static PAINT_IMAGE: OnceLock<PaintImageFn> = OnceLock::new();
@@ -186,6 +213,7 @@ thread_local! {
    static WRAPPED: RefCell<VecDeque<(usize, Arc<Row>)>> =
       const { RefCell::new(VecDeque::new()) };
    static PAINTED: RefCell<Vec<Painted>> = const { RefCell::new(Vec::new()) };
+   static REMOVED_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 const MAX_WRAPPED: usize = 512;
@@ -259,8 +287,10 @@ unsafe extern "C" fn scoped_paint(this: *mut u8, window: *mut c_void, cx: *mut c
    });
    let outer = SCOPE.replace(row.clone());
    let outer_painted = PAINTED.take();
+   let outer_removed = REMOVED_DEPTH.replace(0);
    // SAFETY: the `Div` paint's own arguments, forwarded.
    let out = unsafe { orig(this, window, cx) };
+   REMOVED_DEPTH.set(outer_removed);
    let painted = PAINTED.replace(outer_painted);
    SCOPE.set(outer);
    if let Some(row) = row.filter(|row| !row.marks.grayscale_attachments.is_empty()) {
@@ -290,6 +320,125 @@ fn trace_removed(row: &Row, painted: &[Painted]) {
          format!("removed attachments {ids:?} grayed, painted {urls:?}")
       }
    });
+}
+
+pub fn bracket_removed(attachment: usize, url: &[u8], index: usize) -> usize {
+   let message = crate::accessories::current_rendering_message_id();
+   let Some(marks) = crate::message_decoration::of(message)
+      .filter(|marks| !marks.grayscale_attachments.is_empty())
+   else {
+      return attachment;
+   };
+   let url = String::from_utf8_lossy(url);
+   let ids = &marks.grayscale_attachments;
+   let listed = listed_urls(message, ids).unwrap_or_default();
+   let removed = listed.iter().any(|listed| same_picture(&url, listed))
+      || attachment_id(&url).is_some_and(|id| ids.contains(&id));
+   if !removed {
+      trace("media item", message, || {
+         format!("attachment {index} at {url} is no removed attachment")
+      });
+      return attachment;
+   }
+   // SAFETY: the renderer just made `attachment` on this thread.
+   match unsafe { bracket(attachment, index) } {
+      Ok(attachment) => {
+         trace("media tag", message, || format!("attachment {index} at {url} grays"));
+         attachment
+      },
+      Err((attachment, why)) => {
+         trace("media tag", message, || format!("attachment {index} at {url} untagged: {why}"));
+         attachment
+      },
+   }
+}
+
+/// # Safety
+///
+/// `node` is a live node handle, which this consumes.
+unsafe fn bracket(node: usize, index: usize) -> Result<usize, (usize, &'static str)> {
+   if FOUND.get().is_none() || !gpui::located() {
+      return Err((node, "GPUI is not located"));
+   }
+   // SAFETY: the caller's guarantee; each push hands back the node it took.
+   unsafe {
+      let node = push_bracket(node, index, OPENS).ok_or((node, "no component"))?;
+      let first = crate::bodies::last_child_first(node as *mut c_void);
+      let node = push_bracket(node, index, CLOSES).ok_or((node, "no closing component"))?;
+      first.map(|()| node).map_err(|why| (node, why))
+   }
+}
+
+/// # Safety
+///
+/// As [`bracket`].
+unsafe fn push_bracket(node: usize, index: usize, side: u64) -> Option<usize> {
+   let component = COMPONENT.get()?;
+   let key = format!("sunbird-removed-{index}-{side}");
+   // Discord frees the `Rc`; the vtable has nothing to drop.
+   let rc = gpui::alloc_rc_u64(side)?;
+   let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+   // SAFETY: the locator checked these; the component takes the Rc and the
+   // fallback node, and the push moves the `element_size`-byte component
+   // into `node`.
+   unsafe {
+      let fallback = std::mem::transmute::<usize, NodeNewFn>(component.node_new)();
+      std::mem::transmute::<usize, ComponentFn>(component.component)(
+         element.as_mut_ptr(),
+         key.as_ptr(),
+         key.len(),
+         rc,
+         &raw const BRACKET_VTABLE,
+         fallback,
+      );
+      Some(std::mem::transmute::<usize, PushFn>(component.push)(
+         node,
+         element.as_mut_ptr(),
+      ))
+   }
+}
+
+/// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`.
+unsafe extern "C" fn call_bracket(
+   out: *mut RawAnyElement,
+   side: *const u64,
+   _window: usize,
+   _app: usize,
+) -> *mut RawAnyElement {
+   // SAFETY: the Rc holds the side until its drop.
+   let side = unsafe { side.read() };
+   let (Some(found), Some(mut div)) = (FOUND.get(), gpui::raw_div()) else {
+      return out;
+   };
+   gpui::style_div(&mut div, |s| s.set(s.at.position, POSITION_ABSOLUTE));
+   let Some(element) = gpui::div_any(div) else {
+      return out;
+   };
+   // SAFETY: `out` is Discord's AnyElement return slot.
+   unsafe { out.write(element) };
+   let words = out.cast::<usize>();
+   // SAFETY: as in `wrap_row`, the vtable word follows the arena flag and the
+   // element pointer, and the bracket tables are copies of the `Div` vtable.
+   unsafe {
+      if words.add(2).read() == found.div_table {
+         words.add(2).write(if side == CLOSES { found.closes_table } else { found.opens_table });
+      }
+   }
+   out
+}
+
+unsafe extern "C" fn opens_paint(this: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
+   REMOVED_DEPTH.set(REMOVED_DEPTH.get() + 1);
+   let orig = *DIV_PAINT.get().expect("brackets exist only once DIV_PAINT is set");
+   // SAFETY: the `Div` paint's own arguments, forwarded.
+   unsafe { orig(this, window, cx) }
+}
+
+unsafe extern "C" fn closes_paint(this: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
+   REMOVED_DEPTH.set(REMOVED_DEPTH.get().saturating_sub(1));
+   let orig = *DIV_PAINT.get().expect("brackets exist only once DIV_PAINT is set");
+   // SAFETY: the `Div` paint's own arguments, forwarded.
+   unsafe { orig(this, window, cx) }
 }
 
 unsafe extern "C" fn img_paint(this: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
@@ -363,14 +512,15 @@ unsafe fn grays(bounds: *const Bounds, clip: *const Bounds, radii: *const Corner
             // SAFETY: the painting `Img` owns these bytes until its paint returns.
             .then(|| str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok())
             .flatten();
+         let in_removed = REMOVED_DEPTH.get() > 0;
          if crate::message_decoration::tracing() && !row.marks.grayscale_attachments.is_empty() {
             let picture = Painted {
                url:                url.map(str::to_owned),
-               removed_attachment: url.is_some_and(|url| row.removes(url)),
+               removed_attachment: in_removed || url.is_some_and(|url| row.removes(url)),
             };
             PAINTED.with_borrow_mut(|painted| painted.push(picture));
          }
-         row.grays_picture(url, bounds, radii)
+         in_removed || row.grays_picture(url, bounds, radii)
       })
    });
    if !marked {
@@ -442,8 +592,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: the vtable's `paint` slot holds `Div`'s paint, whose ABI is
    // `PaintFn`.
    let div_paint = unsafe { std::mem::transmute::<usize, PaintFn>(table[paint_word]) };
-   table[paint_word] = scoped_paint as *const () as usize;
-   let scoped_table = Box::leak(table.into_boxed_slice()).as_ptr() as usize;
+   let mut leak_with_paint = |paint: PaintFn| {
+      table[paint_word] = paint as *const () as usize;
+      Box::leak(table.clone().into_boxed_slice()).as_ptr() as usize
+   };
+   let scoped_table = leak_with_paint(scoped_paint);
+   let opens_table = leak_with_paint(opens_paint);
+   let closes_table = leak_with_paint(closes_paint);
    let _ = DIV_PAINT.set(div_paint);
 
    // SAFETY: runs from `prepare` before Discord's threads; the detour takes
@@ -474,9 +629,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          log::warn!("desktop media: Img paint swap failed ({err}), attachments stay in color");
       },
    }
+   match crate::located::FAVORITE_MEDIA.get(ix) {
+      Ok(media) => {
+         if let Some(component) =
+            media.poster.filter(|component| component.element_size <= POSTER_ELEMENT_CAP)
+         {
+            let _ = COMPONENT.set(component);
+         }
+      },
+      Err(err) => log::warn!("desktop media: {err}, removed attachments stay in color"),
+   }
    let _ = FOUND.set(Found {
       div_table: found.div.table,
       scoped_table,
+      opens_table,
+      closes_table,
       img_source: found.img_source,
       string_sources: found.string_sources,
    });

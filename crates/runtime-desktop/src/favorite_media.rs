@@ -665,7 +665,12 @@ extern "C" fn render(
       )
    };
    RENDERING_MEDIA.set(outer);
-   result
+   let url = FOUND
+      .get()
+      .filter(|_| !item.is_null())
+      // SAFETY: the renderer's MediaItem stays live for this call.
+      .and_then(|found| unsafe { http_string(item.add(found.url)) });
+   url.map_or(result, |url| crate::media::bracket_removed(result, url, index))
 }
 
 /// Discord's GIF star for `metadata`, shown as if hovered, in a layer over the

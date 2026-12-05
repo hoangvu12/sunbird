@@ -377,25 +377,11 @@ unsafe fn take_first(
    column: *mut c_void,
    at: &NodeChildren,
 ) -> Result<(), &'static str> {
-   // SAFETY: `root` is a live `Rc`, its counts first and its value's children
-   // where the locator found them. Discord writes a node in place only while
-   // both counts are 1, as this does.
+   // SAFETY: the caller's guarantees.
+   let Children { items, len } = unsafe { children(root, at) }?;
+   // SAFETY: `children` checked the node is this thread's alone and found
+   // its `len` items.
    unsafe {
-      let counts = root.cast::<usize>();
-      if counts.read() != 1 || counts.add(1).read() != 1 {
-         return Err("the root is shared");
-      }
-      let value = root.cast::<u8>().add(RC_VALUE);
-      let capacity = value.add(at.capacity);
-      let inline = capacity.cast::<usize>().read_unaligned() <= (at.capacity - at.data) / at.item;
-      let (items, len) = if inline {
-         (value.add(at.data), capacity)
-      } else {
-         (
-            value.add(at.data).cast::<*mut u8>().read_unaligned(),
-            value.add(at.len),
-         )
-      };
       let count = len.cast::<usize>().read_unaligned();
       let first = items.add(at.node).cast::<*mut c_void>().read_unaligned();
       if count == 0 || first != column {
@@ -404,6 +390,67 @@ unsafe fn take_first(
       std::ptr::copy(items.add(at.item), items, (count - 1) * at.item);
       len.cast::<usize>().write_unaligned(count - 1);
       Ok(())
+   }
+}
+
+/// # Safety
+///
+/// `node` is a live node handle.
+#[cfg(x86_desktop)]
+pub unsafe fn last_child_first(node: *mut c_void) -> Result<(), &'static str> {
+   let at = CHILDREN.get().ok_or("node children are not located")?;
+   // SAFETY: the caller's guarantee.
+   let Children { items, len } = unsafe { children(node, at) }?;
+   // SAFETY: `children` checked the node is this thread's alone and found
+   // its `len` items.
+   unsafe {
+      let count = len.cast::<usize>().read_unaligned();
+      if count < 2 {
+         return Ok(());
+      }
+      let mut last = vec![0u8; at.item];
+      let tail = items.add((count - 1) * at.item);
+      std::ptr::copy_nonoverlapping(tail, last.as_mut_ptr(), at.item);
+      std::ptr::copy(items, items.add(at.item), (count - 1) * at.item);
+      std::ptr::copy_nonoverlapping(last.as_ptr(), items, at.item);
+      Ok(())
+   }
+}
+
+struct Children {
+   items: *mut u8,
+   len:   *mut u8,
+}
+
+/// # Safety
+///
+/// `node` is a live node, and `at` is where nodes keep their children.
+const unsafe fn children(
+   node: *mut c_void,
+   at: &NodeChildren,
+) -> Result<Children, &'static str> {
+   // SAFETY: `node` is a live `Rc`, its counts first and its value's children
+   // where the locator found them. Discord writes a node in place only while
+   // both counts are 1, as callers do.
+   unsafe {
+      let counts = node.cast::<usize>();
+      if counts.read() != 1 || counts.add(1).read() != 1 {
+         return Err("the node is shared");
+      }
+      let value = node.cast::<u8>().add(RC_VALUE);
+      let capacity = value.add(at.capacity);
+      let inline = capacity.cast::<usize>().read_unaligned() <= (at.capacity - at.data) / at.item;
+      Ok(if inline {
+         Children {
+            items: value.add(at.data),
+            len:   capacity,
+         }
+      } else {
+         Children {
+            items: value.add(at.data).cast::<*mut u8>().read_unaligned(),
+            len:   value.add(at.len),
+         }
+      })
    }
 }
 
