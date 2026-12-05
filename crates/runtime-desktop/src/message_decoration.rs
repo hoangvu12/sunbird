@@ -177,3 +177,50 @@ fn worker() -> &'static mpsc::Sender<u64> {
       tx
    })
 }
+
+type EditableFn = unsafe extern "C" fn(message: *const u8, account: u64) -> bool;
+
+static EDITABLE: OnceLock<EditableFn> = OnceLock::new();
+static MESSAGE_ID: OnceLock<usize> = OnceLock::new();
+
+pub fn install_edit_last_skips_deleted(
+   image: &phoenix_hook::image::Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+) {
+   let (test, row) =
+      match (crate::located::MESSAGE_EDITABLE.get(ix), crate::located::MESSAGE_ROW.get(ix)) {
+         (Ok(test), Ok(row)) => (test, row),
+         (Err(err), _) | (_, Err(err)) => {
+            log::warn!("message editable: {err}, Up arrow edits kept deleted messages");
+            return;
+         },
+      };
+   let _ = MESSAGE_ID.set(row.message_id);
+   // SAFETY: runs from `prepare` before Discord's threads; the locator checked
+   // the test reads no stack argument, and the detour takes its two.
+   if let Some(orig) = unsafe {
+      crate::hook::<EditableFn>(
+         image,
+         test,
+         editable_unless_deleted as *const () as usize,
+         "message editable",
+      )
+   } {
+      let _ = EDITABLE.set(orig);
+   }
+}
+
+extern "C" fn editable_unless_deleted(message: *const u8, account: u64) -> bool {
+   // SAFETY: Discord's arguments, forwarded.
+   let editable = unsafe { EDITABLE.wait()(message, account) };
+   let Some(&offset) = MESSAGE_ID.get().filter(|_| editable && !message.is_null()) else {
+      return editable;
+   };
+   // SAFETY: the test reads this live message, which keeps its id here.
+   let id = unsafe { message.add(offset).cast::<u64>().read_unaligned() };
+   let deleted = of(id).is_some_and(|decoration| decoration.deleted);
+   if deleted {
+      trace("edit last", id, || "deleted, so Up arrow passes over it".to_owned());
+   }
+   !deleted
+}

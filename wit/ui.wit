@@ -391,8 +391,8 @@ interface message-decoration-handler {
    }
 
    /// Plugins' answers merge by decorator priority: the first with versions gives the versions,
-   /// the first with a style other than `normal` gives the style, and a picture is gray when any
-   /// plugin asks.
+   /// the first with a style other than `normal` gives the style, and a picture is gray, or a
+   /// message deleted, when any plugin says so.
    record message-decoration {
       /// Drawn above the current content, oldest first, dimmed, each followed by an "(edited)"
       /// label.
@@ -404,6 +404,9 @@ interface message-decoration-handler {
       /// These attachments are gray until hovered, as for ones an edit removed. Discord's
       /// controls for removing an attachment don't apply to them.
       grayscale-attachments: list<snowflake>,
+      /// Discord deleted the message and the plugin keeps showing it, so editing the last message
+      /// (Up arrow) passes over it.
+      deleted: bool,
    }
 
    /// Runs off Discord's UI threads but blocks a drawing worker, like `ui-handler.render`, so it

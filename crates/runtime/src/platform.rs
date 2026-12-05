@@ -224,6 +224,8 @@ pub struct MessageDecoration {
    pub grayscale_media:       bool,
    /// Attachments, by id, gray until hovered.
    pub grayscale_attachments: Vec<u64>,
+   /// Deleted by Discord and still shown.
+   pub deleted:               bool,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show

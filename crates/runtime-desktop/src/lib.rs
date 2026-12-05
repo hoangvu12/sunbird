@@ -386,6 +386,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&ix));
       feature("message_body", || bodies::install(&image, &ix));
+      feature("message_editable", || {
+         message_decoration::install_edit_last_skips_deleted(&image, &ix);
+      });
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));

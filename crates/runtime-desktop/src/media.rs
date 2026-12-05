@@ -199,6 +199,13 @@ type ToolbarFn = unsafe extern "C" fn(
    message: usize,
    cx: usize,
 ) -> usize;
+type FileToolbarFn = unsafe extern "C" fn(
+   message: usize,
+   attachment: u64,
+   key: *const u8,
+   len: usize,
+   cx: usize,
+) -> usize;
 
 const POSITION_ABSOLUTE: u8 = 1;
 const OPENS: u64 = 0;
@@ -214,6 +221,7 @@ static PAINT_IMAGE: OnceLock<PaintImageFn> = OnceLock::new();
 static DIV_PAINT: OnceLock<PaintFn> = OnceLock::new();
 static IMG_PAINT: OnceLock<PaintFn> = OnceLock::new();
 static ADD_TOOLBAR: OnceLock<ToolbarFn> = OnceLock::new();
+static FILE_TOOLBAR: OnceLock<FileToolbarFn> = OnceLock::new();
 
 thread_local! {
    static SCOPE: RefCell<Option<Arc<Row>>> = const { RefCell::new(None) };
@@ -384,6 +392,31 @@ extern "C" fn add_toolbar(
    // SAFETY: Discord's arguments, the tag only ever changed to one that adds
    // no toolbar.
    unsafe { ADD_TOOLBAR.wait()(tile, tag, value, message, cx) }
+}
+
+extern "C" fn file_toolbar(
+   message: usize,
+   attachment: u64,
+   key: *const u8,
+   len: usize,
+   cx: usize,
+) -> usize {
+   let id = crate::accessories::current_rendering_message_id();
+   let marks = crate::message_decoration::of(id);
+   let ids = marks.as_ref().map_or(&[][..], |marks| &marks.grayscale_attachments);
+   if ids.contains(&attachment)
+      && let Some(component) = COMPONENT.get()
+   {
+      trace("file toolbar", id, || format!("file {attachment} gets no hover toolbar"));
+      // SAFETY: `node_new` takes nothing and returns an empty node, which the
+      // helper itself returns when toolbars are off.
+      return unsafe { std::mem::transmute::<usize, NodeNewFn>(component.node_new)() };
+   }
+   if !ids.is_empty() {
+      trace("file toolbar", id, || format!("file {attachment} is not among {ids:?}"));
+   }
+   // SAFETY: Discord's arguments, forwarded.
+   unsafe { FILE_TOOLBAR.wait()(message, attachment, key, len, cx) }
 }
 
 /// # Safety
@@ -683,6 +716,18 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          }
       },
       Err(err) => log::warn!("desktop media: {err}, removed attachments keep their toolbar"),
+   }
+   match crate::located::FILE_TOOLBAR_CALL.get(ix) {
+      Ok(site) => {
+         // SAFETY: runs from `prepare` before Discord's threads; the locator
+         // checked the helper's five arguments, which the detour forwards.
+         if let Some(orig) = unsafe {
+            crate::hook_call(image, site, file_toolbar as *const () as usize, "file toolbar")
+         } {
+            let _ = FILE_TOOLBAR.set(orig);
+         }
+      },
+      Err(err) => log::warn!("desktop media: {err}, removed files keep their toolbar"),
    }
    let _ = FOUND.set(Found {
       div_table: found.div.table,

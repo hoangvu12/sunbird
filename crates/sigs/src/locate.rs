@@ -700,6 +700,16 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message editable",
+      families: DESKTOP,
+      run:      |ix| {
+         let test = commands::message_editable(ix)?;
+         hookable(ix, test)?;
+         Ok(format!("{test:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "client new",
       families: DESKTOP,
       run:      |ix| commands::client_new(ix).map(|func| format!("{func:#x}")),
@@ -1215,6 +1225,17 @@ pub const LOCATORS: &[Locator] = &[
          }
          let found = favorite_media::favorite_media(ix)?;
          Ok(format!("{:#x}", favorite_media::media_toolbar_call(ix, found.render)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "file toolbar call",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("Win64 only".to_owned());
+         }
+         Ok(format!("{:#x}", favorite_media::file_toolbar_call(ix)?))
       },
    },
    #[cfg(desktop_locators)]

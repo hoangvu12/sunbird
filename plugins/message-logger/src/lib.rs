@@ -100,10 +100,17 @@ struct Options {
    #[setting(
       key = "keepEdits",
       title = "Keep edit history",
-      description = "Show earlier versions above edited messages",
+      description = "Keep earlier versions of edited messages",
       default = true
    )]
    keep_edits:           bool,
+   #[setting(
+      key = "inlineEdits",
+      title = "Show edits inline",
+      description = "Show earlier versions above edited messages",
+      default = true
+   )]
+   inline_edits:         bool,
    #[setting(
       key = "keepAttachments",
       title = "Keep removed attachments",
@@ -194,6 +201,8 @@ enum Hook {
    ClearHistory,
    Trim,
    ClearChannel,
+   Guild,
+   Channel,
 }
 
 const LIMIT: usize = 8192;
@@ -264,6 +273,10 @@ thread_local! {
    static MENUS: RefCell<(Vec<Action>, Vec<Mounted>)> = const { RefCell::new((Vec::new(), Vec::new())) };
    static UNHIGHLIGHTED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static MESSAGE: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static PARENTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+   /// Messages the ignore settings skipped when they arrived, which a delete
+   /// carries no author or flags to recognize.
+   static SKIPPED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 struct State {
@@ -308,7 +321,53 @@ fn excluded(
    (options.ignore_bots && bot)
       || excluded_id(&options.ignore_users, author)
       || excluded_id(&options.ignore_channels, channel)
+      || excluded_id(&options.ignore_channels, channel.and_then(parent))
       || excluded_id(&options.ignore_guilds, guild)
+}
+
+fn parent(channel: u64) -> Option<u64> {
+   PARENTS.with_borrow(|parents| parents.get(&channel).copied())
+}
+
+fn learn_parents(channels: Vec<Value>) -> usize {
+   PARENTS.with_borrow_mut(|parents| {
+      let mut learned = 0;
+      for channel in channels {
+         let Some(id) = channel.get("id").and_then(|id| id.unsigned()) else {
+            continue;
+         };
+         match channel.get("parent_id").and_then(|parent| parent.unsigned()) {
+            Some(parent) => {
+               parents.insert(id, parent);
+               learned += 1;
+            },
+            None => {
+               parents.remove(&id);
+            },
+         }
+      }
+      learned
+   })
+}
+
+fn learn_guild_parents(guild: &Value) -> usize {
+   ["channels", "threads"]
+      .into_iter()
+      .filter_map(|key| guild.get(key))
+      .map(|list| learn_parents(list.items()))
+      .sum()
+}
+
+fn skip(message: &Message) {
+   let Some(id) = message.id() else {
+      return;
+   };
+   SKIPPED.with_borrow_mut(|skipped| {
+      if skipped.len() >= LIMIT {
+         skipped.clear();
+      }
+      skipped.insert(id);
+   });
 }
 
 /// Whether the ignore settings hide a kept entry, checked each time one is
@@ -684,7 +743,7 @@ fn restore_removed_attachments(
 }
 
 fn decoration(id: u64, entry: &Entry, options: &Options) -> Option<MessageDecoration> {
-   let versions = if options.keep_edits {
+   let versions = if options.inline_edits {
       entry
          .changes
          .iter()
@@ -708,19 +767,25 @@ fn decoration(id: u64, entry: &Entry, options: &Options) -> Option<MessageDecora
    let grayscale_media = highlighted;
    let grayscale_attachments =
       if options.keep_attachments { entry.removed_attachments.clone() } else { Vec::new() };
+   let deleted = entry.deleted_at.is_some();
    (!versions.is_empty()
       || style != MessageStyle::Normal
       || grayscale_media
-      || !grayscale_attachments.is_empty())
+      || !grayscale_attachments.is_empty()
+      || deleted)
    .then_some(MessageDecoration {
       versions,
       style,
       grayscale_media,
       grayscale_attachments,
+      deleted,
    })
 }
 
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
+   if SKIPPED.with_borrow(|skipped| skipped.contains(&id)) {
+      return false;
+   }
    let options = Options::load();
    // Desktop draws the deleted mark on rows Phoenix loaded from its cache,
    // which never passed through this plugin, so it keeps those without an
@@ -1096,13 +1161,22 @@ impl Plugin for MessageLogger {
          guild:   None,
          author:  None,
       };
-      let hooks = vec![
+      let mut hooks = vec![
          intercept(Hook::Create.into(), Event::MessageCreate.name(), all)?,
          intercept(Hook::Update.into(), Event::MessageUpdate.name(), all)?,
          intercept(Hook::Delete.into(), Event::MessageDelete.name(), all)?,
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
+         subscribe(Hook::Guild.into(), Event::GuildCreate.name(), all)?,
       ];
+      for event in [
+         Event::ChannelCreate.name(),
+         Event::ChannelUpdate.name(),
+         "THREAD_CREATE",
+         "THREAD_UPDATE",
+      ] {
+         hooks.push(subscribe(Hook::Channel.into(), event, all)?);
+      }
       MESSAGE.set(decorate(Hook::Message.into(), Decoration::Message.name(), 1).ok());
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
@@ -1133,7 +1207,9 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if !ignored(&Options::load(), &message) {
+            if ignored(&Options::load(), &message) {
+               skip(&message);
+            } else {
                remember(&message);
             }
             Verdict::Keep
@@ -1153,6 +1229,7 @@ impl Plugin for MessageLogger {
             };
             let options = Options::load();
             if ignored(&options, &message) {
+               skip(&message);
                return Verdict::Keep;
             }
             let author = message.author().and_then(|author| author.id());
@@ -1197,7 +1274,8 @@ impl Plugin for MessageLogger {
                .map(|entry| entry.changes.clone())
                .unwrap_or_default();
             let known = changes.len();
-            if let Some(old) = &old
+            if options.keep_edits
+               && let Some(old) = &old
                && old.content != content
             {
                changes.push(Change {
@@ -1333,9 +1411,25 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
-      if tag == Hook::Ready {
-         read_account();
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      let json = payload.json();
+      match tag {
+         Hook::Ready => {
+            read_account();
+            let guilds = json.get("guilds").map(|guilds| guilds.items()).unwrap_or_default();
+            let learned = guilds.iter().map(learn_guild_parents).sum::<usize>();
+            write(
+               Level::Info,
+               &format!("{learned} channel parents from READY's {} servers", guilds.len()),
+            );
+         },
+         Hook::Guild => {
+            learn_guild_parents(&json);
+         },
+         Hook::Channel => {
+            learn_parents(vec![json]);
+         },
+         _ => {},
       }
    }
 
@@ -1380,7 +1474,9 @@ impl Plugin for MessageLogger {
             let options = Options::load();
             let mut refreshed = false;
             for message in body.messages() {
-               if !ignored(&options, &message) {
+               if ignored(&options, &message) {
+                  skip(&message);
+               } else {
                   refreshed |= remember(&message);
                }
             }
@@ -1478,7 +1574,7 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
-         OptionsKey::KeepAttachments => redraw(None),
+         OptionsKey::KeepAttachments | OptionsKey::InlineEdits => redraw(None),
          OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
@@ -1585,6 +1681,15 @@ fn define_settings() {
       Spec {
          key:         "keepEdits".to_owned(),
          title:       "Keep edit history".to_owned(),
+         description: Some("Keep earlier versions of edited messages".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "inlineEdits".to_owned(),
+         title:       "Show edits inline".to_owned(),
          description: Some("Show earlier versions above edited messages".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,

@@ -237,6 +237,7 @@ pub fn decorate_message(id: u64) -> MessageDecoration {
          };
       }
       merged.grayscale_media |= decoration.grayscale_media;
+      merged.deleted |= decoration.deleted;
       merged.grayscale_attachments.extend(decoration.grayscale_attachments);
    }
    merged.grayscale_attachments.sort_unstable();

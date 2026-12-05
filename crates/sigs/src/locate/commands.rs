@@ -1,7 +1,10 @@
 //! libdiscord's named commands, which take `{"type": name, ...args}` as JSON
 //! and answer in JSON, and the pending reply store the client is read from.
 
-use std::collections::HashMap;
+use std::collections::{
+   HashMap,
+   HashSet,
+};
 
 use crate::{
    Found,
@@ -85,6 +88,49 @@ fn dedup(mut found: Vec<usize>) -> Vec<usize> {
    found.sort_unstable();
    found.dedup();
    found
+}
+
+/// Locates `editable(message, account) -> bool`, which the
+/// `last_editable_message` command (Up arrow in an empty composer) asks of
+/// each of the channel's messages, newest first.
+///
+/// The command's store function reaches it within a few calls through a
+/// small filter that skips the list's placeholder items (`cmp byte [item +
+/// 8], 0`) and hands it the item's message.
+pub fn message_editable(ix: &Index<'_>) -> Found<usize> {
+   const DEPTH: usize = 5;
+   const FILTER_SIZE: usize = 0x40;
+   let stores = entries(ix, b"last_editable_message")
+      .into_iter()
+      .filter_map(|entry| store_call(ix, entry))
+      .collect();
+   let store = crate::one("last_editable_message stores", &dedup(stores))?;
+   let item = ix.isa.arg(1).ok_or("no second argument register")?;
+   let mut seen = HashSet::from([store]);
+   let mut level = vec![store];
+   let mut tests = Vec::new();
+   for _ in 0..DEPTH {
+      let mut next = Vec::new();
+      for func in level.iter().filter_map(|&at| ix.function(at)) {
+         let calls = func.calls();
+         let skips_placeholders = func.steps().iter().any(|s| {
+            matches!(s.op, Op::CmpMem { base, offset: 8, size: 1, value: 0 } if base == item)
+         });
+         if let [test] = calls[..]
+            && func.size() <= FILTER_SIZE
+            && skips_placeholders
+         {
+            tests.push(test);
+         }
+         next.extend(calls.into_iter().filter(|&callee| seen.insert(callee)));
+      }
+      level = next;
+   }
+   let test = crate::one("last editable message tests", &dedup(tests))?;
+   if super::stack_arity(ix, &ix.func(test)?).is_some() {
+      return Err(format!("the editable test {test:#x} reads stack arguments"));
+   }
+   Ok(test)
 }
 
 /// The vtables whose `poll` is `poll`.

@@ -543,6 +543,33 @@ pub fn media_toolbar_call(ix: &Index<'_>, render: usize) -> Found<usize> {
    Ok(site)
 }
 
+/// Locates the file card's call that adds its hover toolbar.
+///
+/// The card names the `attachments:file` key and calls the toolbar helper the
+/// `attachments:media` adder calls, `(message, attachment, key, len, cx) ->
+/// node`, which returns an empty node when the toolbar is off.
+pub fn file_toolbar_call(ix: &Index<'_>) -> Found<usize> {
+   let card = ix.literal(b"attachments:file").one("file card")?;
+   let adder = ix
+      .literal(b"attachments:media")
+      .one("media toolbar adder")?;
+   let Isa::X86_64 { win64: true } = ix.isa else {
+      return Err("the file toolbar helper is told apart by its Win64 stack argument".to_owned());
+   };
+   let helpers = adder.calls();
+   let sites = card
+      .calls_at()
+      .into_iter()
+      .filter(|(_, callee)| helpers.contains(callee))
+      .filter(|&(_, callee)| {
+         ix.function(callee)
+            .is_some_and(|helper| locate::stack_arity(ix, &helper) == Some(5))
+      })
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   crate::one("file toolbar calls", &sites)
+}
+
 /// The selector `(out, window, metadata, id, format, allowed, selected,
 /// context)` draws nothing unless `format` is the GIF one it compares with,
 /// returns an empty accessory for null metadata, and otherwise hands its
