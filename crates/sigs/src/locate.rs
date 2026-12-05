@@ -10,6 +10,8 @@ pub mod calls;
 #[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
+pub mod channel_menu;
+#[cfg(desktop_locators)]
 pub mod chat;
 #[cfg(desktop_locators)]
 pub mod clickable;
@@ -37,6 +39,8 @@ pub mod gateway;
 pub mod gif_picker;
 #[cfg(desktop_locators)]
 pub mod header;
+#[cfg(desktop_locators)]
+pub mod hover_bar;
 #[cfg(desktop_locators)]
 pub mod http;
 #[cfg(desktop_locators)]
@@ -643,9 +647,21 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "hover bar",
+      families: DESKTOP,
+      run:      |ix| hover_bar::hover_bar(ix).map(|bar| format!("{bar:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "message context menu",
       families: DESKTOP,
       run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel menus",
+      families: DESKTOP,
+      run:      |ix| channel_menu::channel_menus(ix).map(|menus| format!("{menus:x?}")),
    },
    Locator {
       name:     "menu submenu",

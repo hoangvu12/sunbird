@@ -290,6 +290,9 @@ pub struct MessageMenu {
    pub vec_push:               usize,
    /// `MenuItem::Separator`'s tag, from a push of an item that is only a tag.
    pub separator_tag:          Option<u64>,
+   /// `drop_in_place::<Vec<MenuItem>>(vec)`, which frees the items and the
+   /// buffer.
+   pub vec_drop:               Option<usize>,
    pub layout:                 MenuLayout,
 }
 
@@ -484,6 +487,82 @@ fn separator_tag(ix: &Index<'_>, vec_push: &Func<'_>, layout: &MenuLayout) -> Op
       [tag] => Some(tag),
       _ => None,
    }
+}
+
+#[cfg(desktop_locators)]
+fn vec_drop(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[Regs],
+   vec_push: usize,
+   size: usize,
+) -> Option<usize> {
+   let vec = ix.isa.arg(0)?;
+   let slot = |at: usize| {
+      match regs[at][usize::from(vec)] {
+         Val::Stack(slot) => Some(slot),
+         _ => None,
+      }
+   };
+   let pushed = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| step.op == Op::Call(vec_push))
+      .filter_map(|(at, _)| slot(at))
+      .collect::<HashSet<_>>();
+   let mut found = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(callee)
+               if callee != vec_push && slot(at).is_some_and(|slot| pushed.contains(&slot)) =>
+            {
+               Some(callee)
+            },
+            _ => None,
+         }
+      })
+      .filter(|&callee| drops_items(ix, callee, size))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [only] => Some(only),
+      _ => None,
+   }
+}
+
+/// Whether `func` reaches a loop stepping `size` bytes through its first call
+/// or jump, a few deep: `Vec::drop` calls the slice drop through a thunk.
+#[cfg(desktop_locators)]
+fn drops_items(ix: &Index<'_>, func: usize, size: usize) -> bool {
+   const DEPTH: usize = 4;
+   const HEAD: usize = 24;
+   let Ok(stride) = isize::try_from(size) else {
+      return false;
+   };
+   let mut at = func;
+   for _ in 0..DEPTH {
+      let steps = crate::index::op::decode_head(ix.image, ix.isa, at, at + HEAD * 15, HEAD);
+      if steps
+         .iter()
+         .any(|step| matches!(step.op, Op::Offset { offset, .. } if offset == stride))
+      {
+         return true;
+      }
+      let next = steps.iter().find_map(|step| {
+         match step.op {
+            Op::Call(target) | Op::Jump(target) => Some(target),
+            _ => None,
+         }
+      });
+      match next {
+         Some(next) => at = next,
+         None => return false,
+      }
+   }
+   false
 }
 
 /// [`MessageMenu`], from the one builder that loads the bare
@@ -734,6 +813,7 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
       with_color,
       vec_push,
       separator_tag: separator_tag(ix, &push, &layout),
+      vec_drop: vec_drop(ix, &steps, &regs, vec_push, layout.size),
       layout,
    })
 }
