@@ -14,6 +14,7 @@ use std::{
       RwLock,
       atomic::{
          AtomicBool,
+         AtomicIsize,
          AtomicUsize,
          Ordering,
       },
@@ -61,6 +62,20 @@ enum CacheEntry {
 const MAX_CACHE_ENTRIES: usize = 8192;
 /// Snowflakes from 2015 on are far above this, so anything below is not an id.
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
+
+/// Whom decorations draw for: a user (a channel for [`Place::Channels`]), and
+/// the guild whose member list shows them, which only member list rows have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+   pub id:    u64,
+   pub guild: Option<u64>,
+}
+
+impl Target {
+   pub const fn of(id: u64) -> Self {
+      Self { id, guild: None }
+   }
+}
 
 /// Where decorations keyed by user id go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +125,8 @@ impl Place {
 pub struct Decorations {
    place:  Place,
    active: AtomicUsize,
-   cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
-   worker: OnceLock<mpsc::Sender<u64>>,
+   cache:  LazyLock<RwLock<BoundedCache<CacheEntry, Target>>>,
+   worker: OnceLock<mpsc::Sender<Target>>,
    /// Whether renders took too long to run inline.
    slow:   AtomicBool,
 }
@@ -151,11 +166,23 @@ impl Decorations {
       }
       if let Ok(mut map) = self.cache.write() {
          match id {
-            Some(id) => map.remove(id),
+            Some(id) => {
+               for target in targets_of(&map, id) {
+                  map.remove(target);
+               }
+            },
             None => map.clear(),
          }
       }
       self.redraw();
+   }
+
+   /// What was drawn or queued for `id`, in every guild.
+   pub fn targets(&self, id: u64) -> Vec<Target> {
+      self
+         .cache
+         .read()
+         .map_or_default(|map| targets_of(&map, id))
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -172,18 +199,18 @@ impl Decorations {
       }
    }
 
-   /// Stores what the decorations drew for `user_id` (a channel id for
-   /// [`Place::Channels`]) and repaints when it changed.
-   pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
-      if self.store_js(user_id, items) {
+   /// Stores what the decorations drew for `target` and repaints when it
+   /// changed.
+   pub fn set_rendered(&'static self, target: Target, items: Vec<RenderedAccessory>) {
+      if self.store_js(target, items) {
          self.redraw();
       }
    }
 
-   /// Caches what JS plugins drew for `user_id`, as `Partial` for the worker
+   /// Caches what JS plugins drew for `target`, as `Partial` for the worker
    /// to add wasm decorations to while any are active. Tells whether the
    /// entry changed.
-   fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
+   fn store_js(&'static self, target: Target, mut items: Vec<RenderedAccessory>) -> bool {
       items.sort_by_key(|a| a.priority);
       let wasm_after = self.wasm_active();
       let entry = if wasm_after {
@@ -192,12 +219,12 @@ impl Decorations {
          CacheEntry::Ready(items)
       };
       let changed = self.cache.write().is_ok_and(|mut map| {
-         let same = map.get(user_id) == Some(&entry);
-         map.insert(user_id, entry);
+         let same = map.get(target) == Some(&entry);
+         map.insert(target, entry);
          !same
       });
       if wasm_after {
-         let _ = self.ensure_worker().send(user_id);
+         let _ = self.ensure_worker().send(target);
       }
       changed
    }
@@ -212,9 +239,9 @@ impl Decorations {
       }
    }
 
-   fn ensure_worker(&'static self) -> &'static mpsc::Sender<u64> {
+   fn ensure_worker(&'static self) -> &'static mpsc::Sender<Target> {
       self.worker.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<u64>();
+         let (tx, rx) = mpsc::channel::<Target>();
          let name = match self.place {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
@@ -225,17 +252,17 @@ impl Decorations {
             .spawn(move || {
                while let Ok(id) = rx.recv() {
                   let mut any_drawn = false;
-                  for uid in batch(id, &rx) {
+                  for target in batch(id, &rx) {
                      if !self.active() {
                         break;
                      }
                      let Some((revision, partial)) = self.cache.read().ok().and_then(|map| {
-                        let partial = match map.get(uid)? {
+                        let partial = match map.get(target)? {
                            CacheEntry::Pending => false,
                            CacheEntry::Partial(_) => true,
                            CacheEntry::Ready(_) => return None,
                         };
-                        Some((map.revision(uid)?, partial))
+                        Some((map.revision(target)?, partial))
                      }) else {
                         continue;
                      };
@@ -243,26 +270,26 @@ impl Decorations {
                         Vec::new()
                      } else {
                         phoenix_runtime::engine().map_or_default(|engine| {
-                           crate::js::ui::render_decorations(&engine, self.place, uid)
+                           crate::js::ui::render_decorations(&engine, self.place, target)
                         })
                      };
                      for &(decoration, end) in self.place.wasm() {
                         items.extend(
-                           phoenix_runtime::wasm_decorate(decoration, uid)
+                           phoenix_runtime::wasm_decorate(decoration, target.id)
                               .into_iter()
                               .map(|rendered| RenderedAccessory::from_wasm(&rendered, end)),
                         );
                      }
                      let drawn = !items.is_empty();
                      let published = self.cache.write().is_ok_and(|mut map| {
-                        let mut items = match map.get(uid) {
+                        let mut items = match map.get(target) {
                            Some(CacheEntry::Partial(js)) => {
                               js.iter().cloned().chain(items).collect()
                            },
                            _ => items,
                         };
                         items.sort_by_key(|a| a.priority);
-                        map.replace_at(uid, revision, CacheEntry::Ready(items))
+                        map.replace_at(target, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
                      any_drawn |= published && drawn;
@@ -276,10 +303,10 @@ impl Decorations {
       })
    }
 
-   /// What the decorations drew for `user_id`, queueing them when unknown.
-   pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+   /// What the decorations drew for `target`, queueing them when unknown.
+   pub fn lookup(&'static self, target: Target) -> Option<Vec<RenderedAccessory>> {
       if let Ok(map) = self.cache.read()
-         && let Some(entry) = map.get(user_id)
+         && let Some(entry) = map.get(target)
       {
          return match entry {
             CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
@@ -289,25 +316,29 @@ impl Decorations {
          };
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(user_id) {
+         if map.contains_key(target) {
             return false;
          }
-         map.insert(user_id, CacheEntry::Pending);
+         map.insert(target, CacheEntry::Pending);
          true
       });
       if !queue {
          return None;
       }
       let Some(mut items) = render_now(&self.slow, |engine| {
-         crate::js::ui::render_decorations(engine, self.place, user_id)
+         crate::js::ui::render_decorations(engine, self.place, target)
       }) else {
-         let _ = self.ensure_worker().send(user_id);
+         let _ = self.ensure_worker().send(target);
          return None;
       };
       items.sort_by_key(|a| a.priority);
-      self.store_js(user_id, items.clone());
+      self.store_js(target, items.clone());
       (!items.is_empty()).then_some(items)
    }
+}
+
+fn targets_of(map: &BoundedCache<CacheEntry, Target>, id: u64) -> Vec<Target> {
+   map.keys().filter(|target| target.id == id).collect()
 }
 
 static ORIG_NAME_CHILD: OnceLock<NameChildFn> = OnceLock::new();
@@ -316,6 +347,8 @@ static ORIG_NAME_CHILD: OnceLock<NameChildFn> = OnceLock::new();
 static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
 const ENV_IS_FRAME: usize = usize::MAX;
 static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+static GUILD_FROM_ID: AtomicIsize = AtomicIsize::new(NO_GUILD);
+const NO_GUILD: isize = isize::MIN;
 
 /// Locates the member row and hooks the calls adding its name, from
 /// `DllMain`.
@@ -328,6 +361,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    gpui::locate_svg(ix);
    let member = crate::located::get("rows::member_row", || rows::member_row(ix));
    let dm = crate::located::DM_ROW.get(ix);
+   match &member {
+      Ok(MemberRow {
+         guild: Some(at), ..
+      }) => GUILD_FROM_ID.store(*at, Ordering::Release),
+      Ok(_) => log::warn!("desktop members: the row's guild did not decode, guildId is null"),
+      Err(_) => {},
+   }
    match member {
       Ok(MemberRow {
          env,
@@ -429,7 +469,7 @@ unsafe extern "C" fn dm_child_detour(
       }
       slot(&DM_USER)
    };
-   decorate(row, user_id, DM_LEAD);
+   decorate(row, Target::of(user_id), DM_LEAD);
    row
 }
 
@@ -485,8 +525,9 @@ unsafe extern "C" fn name_child_detour(
    }
    // SAFETY: `frame` is the closure's environment, or what its decoded slot
    // holding the environment is addressed from; the environment holds a
-   // pointer to the member's user id.
-   let user_id = unsafe {
+   // pointer to the member's user id, a slot of the row's frame, which keeps
+   // the guild's `Option<GuildId>` at the decoded distance from it.
+   let target = unsafe {
       let env = match CLOSURE_SLOT.load(Ordering::Relaxed) {
          ENV_IS_FRAME => frame,
          slot => frame.add(slot).cast::<*const u8>().read_unaligned(),
@@ -501,27 +542,39 @@ unsafe extern "C" fn name_child_detour(
       if id.is_null() {
          return row;
       }
-      id.read_unaligned()
+      let guild = match GUILD_FROM_ID.load(Ordering::Relaxed) {
+         NO_GUILD => None,
+         at => {
+            let option = id.cast::<u8>().offset(at);
+            (option.cast::<u32>().read_unaligned() == 1)
+               .then(|| option.add(8).cast::<u64>().read_unaligned())
+               .filter(|&guild| guild >= MIN_SNOWFLAKE)
+         },
+      };
+      Target {
+         id: id.read_unaligned(),
+         guild,
+      }
    };
-   decorate(row, user_id, 0.0);
+   decorate(row, target, 0.0);
    row
 }
 
-/// Appends what the member decorations drew for `user_id` to `row`, `lead`
+/// Appends what the member decorations drew for `target` to `row`, `lead`
 /// pixels after the name.
-fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
-   if user_id < MIN_SNOWFLAKE {
+fn decorate(row: *mut c_void, target: Target, lead: f32) {
+   if target.id < MIN_SNOWFLAKE {
       return;
    }
-   if let Some(lines) = lines_for(user_id) {
+   if let Some(lines) = lines_for(target) {
       let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead));
    }
 }
 
-/// The text decorations drew for `user_id`, queueing them when unknown.
-fn lines_for(user_id: u64) -> Option<Vec<gpui::Piece>> {
+/// The text decorations drew for `target`, queueing them when unknown.
+fn lines_for(target: Target) -> Option<Vec<gpui::Piece>> {
    let lines = MEMBERS
-      .lookup(user_id)?
+      .lookup(target)?
       .iter()
       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
       .map(RenderedAccessory::piece)
@@ -542,6 +595,7 @@ mod arm64 {
       NameChildFn,
       OnceLock,
       Ordering,
+      Target,
       c_void,
       decorate,
    };
@@ -653,7 +707,7 @@ mod arm64 {
          }
          id_ptr.read_unaligned()
       };
-      decorate(result, user_id, 0.0);
+      decorate(result, Target::of(user_id), 0.0);
       result
    }
 
@@ -707,7 +761,7 @@ mod arm64 {
       let row = unsafe { orig(out, div, child) };
       let user_id = ACTIVE_DM_USER.get();
       if ret == DM_NAME_RETURN.load(Ordering::Relaxed) && user_id != 0 && !row.is_null() {
-         decorate(row, user_id, DM_LEAD);
+         decorate(row, Target::of(user_id), DM_LEAD);
       }
       row
    }

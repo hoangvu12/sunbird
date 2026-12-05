@@ -7,17 +7,18 @@ use std::{
       HashSet,
       VecDeque,
    },
+   hash::Hash,
    sync::mpsc,
 };
 
-pub struct BoundedCache<V> {
-   entries: HashMap<u64, (u64, V)>,
-   order:   VecDeque<u64>,
+pub struct BoundedCache<V, K = u64> {
+   entries: HashMap<K, (u64, V)>,
+   order:   VecDeque<K>,
    limit:   usize,
    next:    u64,
 }
 
-impl<V> BoundedCache<V> {
+impl<V, K: Copy + Eq + Hash> BoundedCache<V, K> {
    pub fn new(limit: usize) -> Self {
       Self {
          entries: HashMap::new(),
@@ -27,21 +28,25 @@ impl<V> BoundedCache<V> {
       }
    }
 
-   pub fn get(&self, key: u64) -> Option<&V> {
+   pub fn get(&self, key: K) -> Option<&V> {
       self.entries.get(&key).map(|(_, value)| value)
    }
 
-   pub fn contains_key(&self, key: u64) -> bool {
+   pub fn contains_key(&self, key: K) -> bool {
       self.entries.contains_key(&key)
+   }
+
+   pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
+      self.order.iter().copied()
    }
 
    /// A worker may only publish a result if the entry it started from still
    /// exists and has not been replaced. Clearing does not reset revisions.
-   pub fn revision(&self, key: u64) -> Option<u64> {
+   pub fn revision(&self, key: K) -> Option<u64> {
       self.entries.get(&key).map(|(revision, _)| *revision)
    }
 
-   pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
+   pub fn insert(&mut self, key: K, value: V) -> Option<V> {
       self.next = self.next.wrapping_add(1);
       let revision = self.next;
       if let Some(entry) = self.entries.get_mut(&key) {
@@ -58,7 +63,7 @@ impl<V> BoundedCache<V> {
    }
 
    /// Publish a result without changing the render's revision.
-   pub fn replace_at(&mut self, key: u64, revision: u64, value: V) -> Option<V> {
+   pub fn replace_at(&mut self, key: K, revision: u64, value: V) -> Option<V> {
       let (current, old) = self.entries.get_mut(&key)?;
       if *current != revision {
          return None;
@@ -66,7 +71,7 @@ impl<V> BoundedCache<V> {
       Some(std::mem::replace(old, value))
    }
 
-   pub fn remove(&mut self, key: u64) {
+   pub fn remove(&mut self, key: K) {
       if self.entries.remove(&key).is_some() {
          self.order.retain(|entry| *entry != key);
       }
@@ -79,7 +84,7 @@ impl<V> BoundedCache<V> {
 }
 
 /// Bound each drain so a busy producer cannot indefinitely delay rendering.
-pub fn batch(first: u64, rx: &mpsc::Receiver<u64>) -> Vec<u64> {
+pub fn batch<K: Copy + Eq + Hash>(first: K, rx: &mpsc::Receiver<K>) -> Vec<K> {
    const MAX_BATCH: usize = 256;
    let mut batch = vec![first];
    let mut seen = HashSet::from([first]);

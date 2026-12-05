@@ -79,7 +79,10 @@ use crate::{
          Outcome,
       },
    },
-   members::Place,
+   members::{
+      Place,
+      Target,
+   },
    modal::{
       self,
       ModalButton,
@@ -364,11 +367,11 @@ const fn api_name(place: Place) -> &'static str {
    }
 }
 
-/// Calls every decoration registered for `place` with `user_id`.
+/// Calls every decoration registered for `place` with `target`.
 fn evaluate_decorations_in_ctx<'js>(
    ctx: &Ctx<'js>,
    place: Place,
-   user_id: u64,
+   target: Target,
 ) -> Vec<RenderedAccessory> {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
@@ -383,7 +386,10 @@ fn evaluate_decorations_in_ctx<'js>(
       let Ok(arg) = Object::new(ctx.clone()) else {
          return out;
       };
-      let _ = arg.set(key, user_id.to_string());
+      let _ = arg.set(key, target.id.to_string());
+      if place == Place::Members {
+         let _ = arg.set("guildId", target.guild.map(|guild| guild.to_string()));
+      }
       match decoration
          .render
          .call::<_, Value<'_>>((arg,))
@@ -403,9 +409,9 @@ fn evaluate_decorations_in_ctx<'js>(
    out
 }
 
-/// Evaluates every decoration registered for `place` with `user_id`.
-pub fn render_decorations(engine: &Engine, place: Place, user_id: u64) -> Vec<RenderedAccessory> {
-   engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, user_id))
+/// Evaluates every decoration registered for `place` with `target`.
+pub fn render_decorations(engine: &Engine, place: Place, target: Target) -> Vec<RenderedAccessory> {
+   engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, target))
 }
 
 /// Calls every `addServerTooltip` render with `guild_id`: each returns one
@@ -572,8 +578,14 @@ fn add_decoration<'js>(
       "update",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<Option<String>>| {
          if let Some(uid) = user_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
-            let items = evaluate_decorations_in_ctx(&ctx, place, uid);
-            decorations.set_rendered(uid, items);
+            let mut targets = decorations.targets(uid);
+            if targets.is_empty() {
+               targets.push(Target::of(uid));
+            }
+            for target in targets {
+               let items = evaluate_decorations_in_ctx(&ctx, place, target);
+               decorations.set_rendered(target, items);
+            }
          } else {
             decorations.clear_cache();
             accessories::invalidate_discord_windows();

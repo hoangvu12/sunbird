@@ -30,6 +30,7 @@ use crate::{
    members::{
       CHANNELS,
       MIN_SNOWFLAKE,
+      Target,
    },
 };
 
@@ -201,7 +202,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
 /// What the channel decorations drew for `channel_id`, before the name and at
 /// the row's end, queueing them when unknown.
 fn pieces_for(channel_id: u64) -> Option<(Vec<gpui::Piece>, Vec<gpui::Piece>)> {
-   let items = CHANNELS.lookup(channel_id)?;
+   let items = CHANNELS.lookup(Target::of(channel_id))?;
    let (mut start, mut end) = (Vec::new(), Vec::new());
    for item in items
       .iter()

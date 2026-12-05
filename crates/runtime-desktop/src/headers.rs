@@ -42,6 +42,7 @@ use crate::{
    members::{
       HEADERS,
       MIN_SNOWFLAKE,
+      Target,
    },
 };
 
@@ -383,7 +384,7 @@ pub fn rendered(message_id: u64, json: Option<&str>) {
    if let Ok(mut map) = AUTHORS.write() {
       map.insert(message_id, author);
    }
-   let _ = HEADERS.lookup(author);
+   let _ = HEADERS.lookup(Target::of(author));
 }
 
 /// The author of `message_id`, queueing the store lookup when unknown.
@@ -427,7 +428,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   .write()
                   .is_ok_and(|mut map| map.replace_at(message_id, revision, author).is_some());
                // Queues the decorations, or redraws with ones already known.
-               if stored && HEADERS.lookup(author).is_some() {
+               if stored && HEADERS.lookup(Target::of(author)).is_some() {
                   invalidate_discord_windows();
                }
             }
@@ -443,7 +444,7 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
       return Vec::new();
    }
    author_of(message_id)
-      .and_then(|author| HEADERS.lookup(author))
+      .and_then(|author| HEADERS.lookup(Target::of(author)))
       .unwrap_or_default()
 }
 

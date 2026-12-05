@@ -1560,11 +1560,12 @@ declare namespace Phoenix {
       render(ctx: MessageContext): Rendered | Promise<Rendered>;
     }): Remover;
     /// Text or icons after a user's name in the member list and on their DM in the DM list.
-    /// Absent on runtimes from before it. It runs once per user, and the result is kept until
-    /// `update(userId)`.
+    /// Absent on runtimes from before it. It runs once per user and guild, and the result is kept
+    /// until `update(userId)`. `guildId` is the guild whose member list shows the user, and `null`
+    /// in the DM list and where the runtime cannot read it.
     addMemberDecoration?(options: {
       priority?: number;
-      render(ctx: { userId: string }): Rendered;
+      render(ctx: { userId: string; guildId?: string | null }): Rendered;
     }): Remover;
     /// Text or icons before a channel's name in the channel list, drawn on Desktop Phoenix on
     /// Windows and doing nothing elsewhere. It runs once per channel, and the result is kept
