@@ -1,7 +1,10 @@
 //! Discord builds a message's body from markup it parsed when the row's view
 //! data was made, so its renderer can't draw another string.
 
+mod markdown;
+
 use std::{
+   cell::Cell,
    ffi::c_void,
    sync::{
       Arc,
@@ -12,6 +15,7 @@ use std::{
    },
 };
 
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    BodyStyle,
    Decoration,
@@ -23,6 +27,10 @@ use phoenix_sigs::locate::{
    message,
 };
 
+use self::markdown::{
+   Marks,
+   Piece,
+};
 use crate::{
    accessories::{
       argb_to_rgba,
@@ -36,14 +44,29 @@ use crate::{
       RawVec,
       host_vec,
    },
-   gpui::SharedString,
+   gpui::{
+      self,
+      SharedString,
+   },
 };
 
 const DELETED_TEXT_ARGB: u32 = 0xFFF2_3F43;
+const DELETED_STRONG_ARGB: u32 = 0xFFBE_3535;
 const DELETED_WASH_ARGB: u32 = 0x26F0_4747;
+const LINK_DARK_ARGB: u32 = 0xFF00_A8FC;
+const LINK_LIGHT_ARGB: u32 = 0xFF00_67E0;
+const CODE_DARK_ARGB: u32 = 0xFF2B_2D31;
+const CODE_LIGHT_ARGB: u32 = 0xFFEB_EDEF;
+const FALLBACK_TEXT_RGBA: u32 = 0xDBDE_E1FF;
+const CODE_FONT: &str = "gg sans mono";
+const BOLD_WEIGHT: f32 = 700.0;
+const DISPLAY_FLEX: u8 = 1;
+const FLEX_WRAP: u8 = 1;
+const ALIGN_BASELINE: u8 = 5;
 const EDITED: &str = "(edited)";
 const MAX_VERSIONS: usize = 50;
 const MAX_CACHE_ENTRIES: usize = 8192;
+const CONTENT_ARGS: usize = 10;
 
 type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
 type NodeFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -52,59 +75,141 @@ type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void
 type TextColorFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 /// Moves the text in.
 type PushTextFn = unsafe extern "C" fn(*mut c_void, *mut SharedString) -> *mut c_void;
+/// May swap the node in its slot for a copy, which it then styles.
+type StyleMutFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 /// Moves both strings in.
 type EditedLabelFn = unsafe extern "C" fn(*mut RawVec, *mut RawVec, *const c_void) -> *mut c_void;
+type ContentFn = unsafe extern "C" fn(
+   usize,
+   usize,
+   *const c_void,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut c_void;
 
 struct Nodes {
-   new:            NodeNewFn,
-   flex:           NodeFn,
-   flex_col:       NodeFn,
-   child:          ChildNodeFn,
-   color:          TextColorFn,
-   push:           PushTextFn,
-   edited_label:   EditedLabelFn,
-   context_offset: usize,
+   new:          NodeNewFn,
+   flex:         NodeFn,
+   flex_col:     NodeFn,
+   child:        ChildNodeFn,
+   color:        TextColorFn,
+   push:         PushTextFn,
+   style_mut:    StyleMutFn,
+   edited_label: EditedLabelFn,
 }
 
 static NODES: OnceLock<Nodes> = OnceLock::new();
+static CONTENT: OnceLock<ContentFn> = OnceLock::new();
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match locate(ix) {
-      Ok(nodes) => {
-         log::info!(
-            "desktop bodies: earlier versions drawn with label {:#x} (context +{:#x})",
-            nodes.edited_label as usize,
-            nodes.context_offset
-         );
-         let _ = NODES.set(nodes);
+#[derive(Clone, Copy)]
+struct Rendering {
+   message_id:        u64,
+   default_text_rgba: Option<u32>,
+}
+
+thread_local! {
+   static RENDERING: Cell<Option<Rendering>> = const { Cell::new(None) };
+}
+
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let (nodes, site) = match locate(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop bodies: {err}, drawing no earlier versions");
+         return;
       },
-      Err(err) => log::warn!("desktop bodies: {err}, drawing no earlier versions"),
+   };
+   if NODES.set(nodes).is_err() {
+      return;
+   }
+   // SAFETY: runs from `prepare` before Discord's threads reach the builder,
+   // and the detour takes the content call's arguments, which the locator
+   // counted.
+   let content = unsafe {
+      crate::hook_call::<ContentFn>(
+         image,
+         site,
+         content_detour as *const () as usize,
+         "desktop bodies",
+      )
+   };
+   if let Some(content) = content {
+      let _ = CONTENT.set(content);
+      log::info!("desktop bodies: earlier versions drawn above the content called @ {site:#x}");
    }
 }
 
-fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<Nodes, String> {
+fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize), String> {
    let row = crate::located::MESSAGE_ROW.get(ix)?;
    let body = crate::located::get("message::message_body", || {
       message::message_body(ix, row.func)
    })?;
    let found = crate::located::get("message::body_nodes", || message::body_nodes(ix, &body))?;
+   if found.content_arity.is_none_or(|arity| arity > CONTENT_ARGS) {
+      return Err(format!("the content call reads {:?} arguments", found.content_arity));
+   }
    let header = crate::located::get("header::message_header", || header::message_header(ix))?;
    let text = crate::located::get("header::node_text", || header::node_text(ix, &header))?;
    // SAFETY: decoded from Discord's own calls with these signatures: nothing;
    // a handle, twice; two handles; a handle and a packed color; a handle and
-   // the text's address; two strings' addresses and the context.
-   unsafe {
-      Ok(Nodes {
-         new:            std::mem::transmute::<usize, NodeNewFn>(text.new),
-         flex:           std::mem::transmute::<usize, NodeFn>(found.column[0]),
-         flex_col:       std::mem::transmute::<usize, NodeFn>(found.column[1]),
-         child:          std::mem::transmute::<usize, ChildNodeFn>(header.child_node),
-         color:          std::mem::transmute::<usize, TextColorFn>(text.color),
-         push:           std::mem::transmute::<usize, PushTextFn>(text.push),
-         edited_label:   std::mem::transmute::<usize, EditedLabelFn>(found.edited_label),
-         context_offset: found.context_offset,
-      })
-   }
+   // the text's address; the handle's slot; two strings' addresses and the
+   // context.
+   let nodes = unsafe {
+      Nodes {
+         new:          std::mem::transmute::<usize, NodeNewFn>(text.new),
+         flex:         std::mem::transmute::<usize, NodeFn>(found.column[0]),
+         flex_col:     std::mem::transmute::<usize, NodeFn>(found.column[1]),
+         child:        std::mem::transmute::<usize, ChildNodeFn>(header.child_node),
+         color:        std::mem::transmute::<usize, TextColorFn>(text.color),
+         push:         std::mem::transmute::<usize, PushTextFn>(text.push),
+         style_mut:    std::mem::transmute::<usize, StyleMutFn>(found.style_mut),
+         edited_label: std::mem::transmute::<usize, EditedLabelFn>(found.edited_label),
+      }
+   };
+   Ok((nodes, found.content))
+}
+
+pub fn building_with_versions<R>(
+   message_id: u64,
+   default_text_rgba: Option<u32>,
+   build: impl FnOnce() -> R,
+) -> R {
+   let outer = RENDERING.replace(Some(Rendering {
+      message_id,
+      default_text_rgba,
+   }));
+   let out = build();
+   RENDERING.set(outer);
+   out
+}
+
+unsafe extern "C" fn content_detour(
+   message: usize,
+   a1: usize,
+   context: *const c_void,
+   a3: usize,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+) -> *mut c_void {
+   let Some(original) = CONTENT.get() else {
+      return std::ptr::null_mut();
+   };
+   // SAFETY: the content call's own arguments, forwarded verbatim.
+   let drawn = unsafe { original(message, a1, context, a3, s0, s1, s2, s3, s4, s5) };
+   let Some(rendering) = RENDERING.take() else {
+      return drawn;
+   };
+   // SAFETY: runs inside the body builder, which made `drawn` and `context`.
+   unsafe { versions_above(drawn, rendering, context) }
 }
 
 #[derive(PartialEq, Eq)]
@@ -200,84 +305,131 @@ pub fn row_wash(message_id: u64) -> Option<u32> {
       .map(|_| DELETED_WASH_ARGB)
 }
 
-/// # Safety
-///
-/// Runs on Discord's render thread right after the body builder returned
-/// `body` for `config`, where Discord makes its own nodes.
-pub unsafe fn with_versions(
-   body: *mut c_void,
-   message_id: u64,
-   config: *const u8,
-   text_rgba: u32,
-) -> *mut c_void {
-   let Some(nodes) = NODES.get() else {
-      return body;
-   };
-   let Some(found) = body_of(message_id).filter(|found| !found.versions.is_empty()) else {
-      return body;
-   };
-   if body.is_null() || config.is_null() {
-      return body;
+struct Palette {
+   text_rgba:   u32,
+   strong_rgba: u32,
+   link_rgba:   u32,
+   code_argb:   u32,
+}
+
+impl Palette {
+   fn of(text_rgba: u32, deleted: bool) -> Self {
+      let dark = is_dark_theme_text(text_rgba);
+      let (text, strong, link) = if deleted {
+         let text = argb_to_rgba(DELETED_TEXT_ARGB);
+         let strong = argb_to_rgba(DELETED_STRONG_ARGB);
+         (text, strong, strong)
+      } else {
+         let link = if dark { LINK_DARK_ARGB } else { LINK_LIGHT_ARGB };
+         (text_rgba, text_rgba, argb_to_rgba(link))
+      };
+      Self {
+         text_rgba:   dimmed(text, dark),
+         strong_rgba: dimmed(strong, dark),
+         link_rgba:   dimmed(link, dark),
+         code_argb:   if dark { CODE_DARK_ARGB } else { CODE_LIGHT_ARGB },
+      }
    }
-   let deleted = found.style == BodyStyle::DeletedText;
-   let color = dimmed(if deleted { argb_to_rgba(DELETED_TEXT_ARGB) } else { text_rgba });
-   // SAFETY: `config` is the builder's live config, which holds the label's
-   // context at the decoded offset; the node calls take and return live
-   // handles, consuming what they are given.
-   unsafe {
-      let context = config
-         .add(nodes.context_offset)
-         .cast::<*const c_void>()
-         .read_unaligned();
-      let mut column = (nodes.flex_col)((nodes.flex)((nodes.new)()));
-      if column.is_null() {
-         return body;
+
+   const fn of_marks(&self, marks: Marks) -> u32 {
+      if marks.link {
+         self.link_rgba
+      } else if marks.bold {
+         self.strong_rgba
+      } else {
+         self.text_rgba
       }
-      let skip = found.versions.len().saturating_sub(MAX_VERSIONS);
-      for version in &found.versions[skip..] {
-         let line = version_line(nodes, version, color, context, deleted);
-         if !line.is_null() {
-            column = (nodes.child)(column, line);
-         }
-         if column.is_null() {
-            return body;
-         }
-      }
-      (nodes.child)(column, body)
    }
 }
 
 /// # Safety
 ///
-/// As [`with_versions`]; `context` is the label's context or null.
+/// Runs inside the body builder, on Discord's render thread, where `drawn`
+/// was just made and `context` is the label's context or null.
+unsafe fn versions_above(
+   drawn: *mut c_void,
+   rendering: Rendering,
+   context: *const c_void,
+) -> *mut c_void {
+   let Some(nodes) = NODES.get() else {
+      return drawn;
+   };
+   let Some(found) = body_of(rendering.message_id).filter(|found| !found.versions.is_empty())
+   else {
+      return drawn;
+   };
+   let deleted = found.style == BodyStyle::DeletedText;
+   let palette = Palette::of(rendering.default_text_rgba.unwrap_or(FALLBACK_TEXT_RGBA), deleted);
+   // SAFETY: the node calls take and return live handles, consuming what they
+   // are given.
+   unsafe {
+      let mut column = (nodes.flex_col)((nodes.flex)((nodes.new)()));
+      if column.is_null() {
+         return drawn;
+      }
+      let skip = found.versions.len().saturating_sub(MAX_VERSIONS);
+      for version in &found.versions[skip..] {
+         let line = version_line(nodes, version, &palette, context, deleted);
+         if !line.is_null() {
+            column = (nodes.child)(column, line);
+         }
+         if column.is_null() {
+            return drawn;
+         }
+      }
+      if drawn.is_null() {
+         column
+      } else {
+         (nodes.child)(column, drawn)
+      }
+   }
+}
+
+/// # Safety
+///
+/// As [`versions_above`].
 unsafe fn version_line(
    nodes: &Nodes,
    version: &MessageVersion,
-   color: u32,
+   palette: &Palette,
    context: *const c_void,
    deleted: bool,
 ) -> *mut c_void {
-   // SAFETY: as `with_versions`. The text is an `Arc<str>` on Discord's heap,
-   // and the label's strings come from its allocator, all freed by Discord
-   // with the nodes they move into.
+   // SAFETY: as `versions_above`. Texts are `Arc<str>`s on Discord's heap, and
+   // the label's strings come from its allocator, all freed by Discord with
+   // the nodes they move into.
    unsafe {
-      let mut line = (nodes.color)((nodes.new)(), color);
+      let mut line = (nodes.new)();
+      let flowing = try_style(nodes, &mut line, |s| {
+         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.flex_wrap, FLEX_WRAP);
+         s.set(s.at.align_items, ALIGN_BASELINE);
+      });
       if line.is_null() {
          return line;
       }
-      let mut text = SharedString::from_str(&version.content);
-      line = (nodes.push)(line, &raw mut text);
+      if flowing {
+         for piece in markdown::pieces(&version.content) {
+            let node = piece_node(nodes, &piece, palette);
+            if !node.is_null() {
+               line = (nodes.child)(line, node);
+            }
+            if line.is_null() {
+               return line;
+            }
+         }
+      } else {
+         line = push_text(nodes, (nodes.color)(line, palette.text_rgba), &version.content);
+      }
       if line.is_null() || context.is_null() {
          return line;
       }
-      let tooltip = local_time(version.edited_at);
-      let mut tooltip = host_vec(tooltip.as_ptr(), tooltip.len());
-      let mut label_text = host_vec(EDITED.as_ptr(), EDITED.len());
-      let mut label = (nodes.edited_label)(&raw mut tooltip, &raw mut label_text, context);
-      if deleted && !label.is_null() {
-         label = (nodes.color)(label, color);
+      let gap = text_node(nodes, " ", palette.text_rgba);
+      if !gap.is_null() {
+         line = (nodes.child)(line, gap);
       }
-      if label.is_null() {
+      let label = edited_label(nodes, version, palette, context, deleted);
+      if line.is_null() || label.is_null() {
          line
       } else {
          (nodes.child)(line, label)
@@ -285,8 +437,103 @@ unsafe fn version_line(
    }
 }
 
-fn dimmed(rgba: u32) -> u32 {
-   if is_dark_theme_text(rgba) {
+/// Discord's `(edited)` label with when `version` was replaced as its tooltip,
+/// in the version's color when `deleted`.
+///
+/// # Safety
+///
+/// As [`versions_above`]; `context` is the label's context.
+unsafe fn edited_label(
+   nodes: &Nodes,
+   version: &MessageVersion,
+   palette: &Palette,
+   context: *const c_void,
+   deleted: bool,
+) -> *mut c_void {
+   let tooltip = local_time(version.edited_at);
+   // SAFETY: as `versions_above`; both strings come from Discord's allocator
+   // and move into the label.
+   unsafe {
+      let mut tooltip = host_vec(tooltip.as_ptr(), tooltip.len());
+      let mut label_text = host_vec(EDITED.as_ptr(), EDITED.len());
+      let label = (nodes.edited_label)(&raw mut tooltip, &raw mut label_text, context);
+      if deleted && !label.is_null() {
+         (nodes.color)(label, palette.text_rgba)
+      } else {
+         label
+      }
+   }
+}
+
+/// # Safety
+///
+/// As [`versions_above`].
+unsafe fn piece_node(nodes: &Nodes, piece: &Piece, palette: &Palette) -> *mut c_void {
+   // SAFETY: as `versions_above`.
+   unsafe {
+      match piece {
+         Piece::Break => {
+            let mut node = (nodes.new)();
+            try_style(nodes, &mut node, |s| {
+               s.length(s.at.size[0], gpui::W_FULL);
+               s.length(s.at.size[1], gpui::gpui_px(0.0));
+            });
+            node
+         },
+         Piece::Word(text, marks) => {
+            let mut node = (nodes.color)((nodes.new)(), palette.of_marks(*marks));
+            if marks.bold || marks.code {
+               try_style(nodes, &mut node, |s| {
+                  if let Some(weight) = s.at.font_weight.filter(|_| marks.bold) {
+                     s.float(weight, BOLD_WEIGHT);
+                  }
+                  if marks.code {
+                     s.solid_background(gpui::argb_to_hsla(palette.code_argb));
+                     s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
+                     s.pad_xy(3.0, 0.0);
+                     s.shared_string(s.at.font_family, SharedString::from_static(CODE_FONT));
+                  }
+               });
+            }
+            push_text(nodes, node, text)
+         },
+      }
+   }
+}
+
+/// # Safety
+///
+/// As [`versions_above`].
+unsafe fn text_node(nodes: &Nodes, text: &str, rgba: u32) -> *mut c_void {
+   // SAFETY: as `versions_above`.
+   unsafe { push_text(nodes, (nodes.color)((nodes.new)(), rgba), text) }
+}
+
+/// # Safety
+///
+/// As [`versions_above`].
+unsafe fn push_text(nodes: &Nodes, node: *mut c_void, text: &str) -> *mut c_void {
+   if node.is_null() {
+      return node;
+   }
+   let mut text = SharedString::from_str(text);
+   // SAFETY: as `versions_above`; the text moves into the node.
+   unsafe { (nodes.push)(node, &raw mut text) }
+}
+
+/// # Safety
+///
+/// As [`versions_above`]; `node` is a live handle or null.
+unsafe fn try_style(nodes: &Nodes, node: &mut *mut c_void, f: impl FnOnce(&gpui::Style)) -> bool {
+   if node.is_null() || !gpui::located() {
+      return false;
+   }
+   // SAFETY: as `versions_above`; `style_mut` returns the node's live style.
+   unsafe { gpui::try_style_refinement((nodes.style_mut)(node), f) }
+}
+
+fn dimmed(rgba: u32, dark: bool) -> u32 {
+   if dark {
       at_80_percent_brightness(rgba)
    } else {
       at_half_opacity(rgba)

@@ -1292,6 +1292,23 @@ pub fn div_into_any_addr() -> Option<usize> {
    SYMBOLS.get().map(|s| s.div_into_any_raw)
 }
 
+/// # Safety
+///
+/// `style` is null or a live `StyleRefinement`.
+pub unsafe fn try_style_refinement(style: *mut u8, f: impl FnOnce(&Style)) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if style.is_null() {
+      return false;
+   }
+   f(&Style {
+      ptr: style,
+      at:  &sym.layout.style,
+   });
+   true
+}
+
 pub fn raw_div() -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
    Some(Builder { sym }.raw_div())

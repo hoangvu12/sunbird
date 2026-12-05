@@ -372,7 +372,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&ix));
-      feature("message_body", || bodies::install(&ix));
+      feature("message_body", || bodies::install(&image, &ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));

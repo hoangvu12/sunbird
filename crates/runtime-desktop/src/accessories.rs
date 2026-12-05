@@ -593,21 +593,24 @@ unsafe extern "C" fn build_body_detour(
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
-   // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   let body = unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) };
-   if config.is_null() {
-      return body;
-   }
-   // SAFETY: `msg` and `config` are the builder's live arguments, and the
-   // text color slot sits at the decoded `row_colors` offset of `config`.
-   unsafe {
-      let config = config.cast::<u8>();
-      let text = config
-         .add(ROW_COLORS_OFFSET.load(Ordering::Relaxed))
-         .cast::<u32>()
-         .read_unaligned();
-      crate::bodies::with_versions(body, body_message_id(msg), config, text)
-   }
+   // SAFETY: `msg` is the builder's live argument, and `config`'s text color
+   // slot sits at the decoded `row_colors` offset.
+   let (message_id, text_rgba) = unsafe {
+      (
+         body_message_id(msg),
+         (!config.is_null()).then(|| {
+            config
+               .cast::<u8>()
+               .add(ROW_COLORS_OFFSET.load(Ordering::Relaxed))
+               .cast::<u32>()
+               .read_unaligned()
+         }),
+      )
+   };
+   crate::bodies::building_with_versions(message_id, text_rgba, || {
+      // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+      unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   })
 }
 
 /// # Safety

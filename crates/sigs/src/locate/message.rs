@@ -300,21 +300,27 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    })
 }
 
-/// What the body builder makes its own nodes with, for nodes added beside the
-/// ones it returns.
+/// What the body builder makes its own nodes with, and its call drawing the
+/// message's content under the header.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyNodes {
    /// `flex(node) -> node`, then `flex_col(node) -> node`, which make the
    /// builder's root a column.
-   pub column:         [usize; 2],
+   pub column:        [usize; 2],
+   /// `style_mut(&mut node) -> &mut StyleRefinement`, which both column
+   /// setters write through.
+   pub style_mut:     usize,
    /// `edited_label(tooltip: &mut String, label: &mut String, context) ->
    /// node`, Discord's small `(edited)` label showing `tooltip` on hover. Both
    /// strings move in.
-   pub edited_label:   usize,
-   /// `config + context_offset` holds the label's `context`.
-   pub context_offset: usize,
+   pub edited_label:  usize,
+   /// The builder's one call to `content(message, _, context, ..) ->
+   /// Option<node>`, its third argument the label's context.
+   pub content:       usize,
+   /// The integer arguments `content` reads.
+   pub content_arity: Option<usize>,
    /// The integer arguments the builder reads, which its detour forwards.
-   pub arity:          Option<usize>,
+   pub arity:         Option<usize>,
 }
 
 /// Locates [`BodyNodes`] in `body`'s builder.
@@ -332,12 +338,12 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
          _ => None,
       })
       .collect::<Vec<_>>();
-   let column = calls
+   let (column, style_mut) = calls
       .windows(2)
       .find_map(|pair| {
          let first = style_flag(ix, pair[0])?;
          let second = style_flag(ix, pair[1])?;
-         (first == second && pair[0] != pair[1]).then_some([pair[0], pair[1]])
+         (first == second && pair[0] != pair[1]).then_some(([pair[0], pair[1]], first))
       })
       .ok_or("the body builder sets no column on its root")?;
 
@@ -350,10 +356,10 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
       .iter()
       .rposition(|step| matches!(step.op, Op::Branch(_)))
       .ok_or("no branch before the message-edited- template")?;
-   let edited_label = flat[branch..template]
+   let (label_site, edited_label) = flat[branch..template]
       .iter()
       .find_map(|step| match step.op {
-         Op::Call(target) => Some(target),
+         Op::Call(target) => Some((step.at, target)),
          _ => None,
       })
       .ok_or("no call before the message-edited- template")?;
@@ -386,27 +392,32 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
          loads.push((step.at, reg, offset));
       }
    });
-   let contexts = loads
+   let contents = loads
       .into_iter()
-      .filter(|&(at, reg, _)| {
-         let Some(from) = flat.iter().position(|step| step.at == at) else {
-            return false;
-         };
-         let mut passed = false;
+      .filter_map(|(at, reg, _)| {
+         let from = flat.iter().position(|step| step.at == at)?;
+         let mut first = None;
          flow::follow(ix.isa, &flat[from + 1..], reg, |step, holds| {
-            passed |= matches!(step.op, Op::Call(_)) && holds(third);
+            if let Op::Call(target) = step.op
+               && first.is_none()
+               && step.at > label_site
+               && holds(third)
+            {
+               first = Some((step.at, target));
+            }
          });
-         passed
+         first
       })
-      .map(|(_, _, offset)| offset)
       .collect::<Vec<_>>();
-   let &[context] = contexts.as_slice() else {
-      return Err(format!("edited label contexts: {contexts:x?}"));
+   let &[(content, target)] = contents.as_slice() else {
+      return Err(format!("content calls taking the label's context: {contents:x?}"));
    };
    Ok(BodyNodes {
       column,
+      style_mut,
       edited_label,
-      context_offset: usize::try_from(context).map_err(|_| "negative edited label context")?,
+      content,
+      content_arity: super::stack_arity(ix, &ix.func(target)?),
       arity: super::stack_arity(ix, &func),
    })
 }
