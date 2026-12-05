@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(desktop_locators)]
+pub mod autocomplete;
+#[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -698,6 +700,18 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          emoji_check(ix)
             .map(|check| format!("{:#x}, intention +{:#x}", check.func, check.intention))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "emoji autocomplete",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = autocomplete::emoji_autocomplete(ix)?;
+         for func in [found.rank, found.search] {
+            hookable(ix, func)?;
+         }
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
