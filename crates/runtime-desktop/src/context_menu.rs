@@ -796,6 +796,15 @@ fn action_item(
       message,
       channel,
    });
+   click_item(syms, action, token, &MENU_ACTION_VTBL)
+}
+
+fn click_item(
+   syms: &MenuSymbols,
+   action: &ActionMeta,
+   token: u64,
+   vtbl: &'static RcFnVtbl,
+) -> Option<RawMenuItem> {
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
    let at = &syms.layout;
@@ -803,7 +812,7 @@ fn action_item(
    item.put(0, at.action_tag);
    item.put(at.on_click_tag, 0u64);
    item.put(at.on_click, rc_ptr);
-   item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
+   item.put(at.on_click + 8, ptr::from_ref(vtbl));
    Some(finish_item(syms, item, at.props, action))
 }
 
@@ -1164,4 +1173,36 @@ fn press_item(
    // SAFETY: `vec` is the builder's `Vec<MenuItem>`, whose items stay allocated.
    unsafe { (*vec).len = 0 };
    true
+}
+
+/// Whether [`append_rows`] can build items on this build.
+pub fn items_ready() -> bool {
+   MENU_SYMS.get().is_some()
+}
+
+/// Appends a separator and an item per row to `vec`, the `Vec<MenuItem>` a
+/// menu builder other than `MessageContextMenu` just returned. Pressing a row
+/// runs `vtbl.call` on an `Rc` holding its token.
+pub fn append_rows(vec: *mut RawMenuVec, rows: &[(ActionMeta, u64)], vtbl: &'static RcFnVtbl) {
+   let Some(syms) = MENU_SYMS.get() else {
+      return;
+   };
+   if rows.is_empty() || vec.is_null() {
+      return;
+   }
+   // SAFETY: `vec` is the live `Vec<MenuItem>` the builder returned.
+   if unsafe { (*vec).len > 0 }
+      && let Some(tag) = syms.separator_tag
+   {
+      let mut sep = RawMenuItem::zeroed();
+      sep.put(0, tag);
+      // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
+      unsafe { (syms.vec_push)(vec, &raw mut sep) };
+   }
+   for (action, token) in rows {
+      if let Some(mut item) = click_item(syms, action, *token, vtbl) {
+         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+         unsafe { (syms.vec_push)(vec, &raw mut item) };
+      }
+   }
 }

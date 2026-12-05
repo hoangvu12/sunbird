@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod fonts;
+pub mod menus;
 pub mod native;
 pub mod themes;
 pub mod ui;
@@ -24,6 +25,7 @@ use crate::{
    context_menu,
    double_click,
    emoji,
+   entity_menus::Menu,
    holds,
    js::{
       commands::Registered,
@@ -60,6 +62,11 @@ pub struct Desktop<'js> {
    pub channels:         RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
+   /// `phoenix.ui.addContextMenuItem` items of the user, server and role
+   /// menus.
+   pub menu_items:       RefCell<Vec<(Menu, DesktopAction<'js>)>>,
+   /// `phoenix.ui.menus`, made when the first plugin loads.
+   pub menus:            RefCell<Option<menus::Handles<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
@@ -155,6 +162,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       context_menu::sync_actions(meta);
    }
    drop(actions);
+   menus::unload(&registry, name);
 
    registry
       .page_buttons

@@ -817,7 +817,7 @@ fn remove_action(ctx: &Ctx<'_>, id: u64) {
    }
 }
 
-fn add_message_action<'js>(
+pub(super) fn add_message_action<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
@@ -2407,6 +2407,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          add_message_action(&ctx, &action_owner, &options)
       })?,
    )?;
+   super::menus::add(ctx, plugin, &ui)?;
 
    let page_owner = plugin.to_owned();
    ui.set(

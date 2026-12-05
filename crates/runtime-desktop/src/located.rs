@@ -68,6 +68,10 @@ use phoenix_sigs::{
          self,
          DismissStack,
       },
+      entity_menus::{
+         self,
+         EntityMenus,
+      },
       favorite_media::{
          self,
          FavoriteMedia,
@@ -285,6 +289,10 @@ pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+pub static ENTITY_MENUS: Locator<EntityMenus> =
+   Locator::new("entity_menus::entity_menus", |ix| {
+      entity_menus::entity_menus(ix)
+   });
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
 pub static DISMISS_STACK: Locator<DismissStack> =
@@ -344,6 +352,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SELECTABLE,
       &RAIL_ITEM,
       &DISMISS_STACK,
+      &ENTITY_MENUS,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,
       &SERVER_TOOLTIP,

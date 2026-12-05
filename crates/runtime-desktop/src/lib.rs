@@ -23,6 +23,7 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+mod entity_menus;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
@@ -379,6 +380,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
+   if cfg!(windows) {
+      feature("entity_menus", || entity_menus::install(&image, &ix));
+   }
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));

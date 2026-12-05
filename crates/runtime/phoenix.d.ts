@@ -1403,6 +1403,20 @@ declare namespace Phoenix {
     update?(id?: string): void;
   }
 
+  /// What each native context menu was opened on. Ids are snowflake strings.
+  interface MenuContexts {
+    message: MessageContext;
+    /// A user anywhere: chat, member list, DMs, voice. `guildId` is the server it was opened in.
+    user: { userId: string; guildId: string | null };
+    /// A server icon in the server list.
+    guild: { guildId: string };
+    /// A role pill on a profile.
+    role: { roleId: string };
+  }
+
+  /// One handle per native context menu hooked on this build.
+  type Menus = { readonly [M in keyof MenuContexts]?: Sig<MenuContexts[M]> };
+
   /// A pressable piece of text, or plain text without `onPress`. `color` (32-bit ARGB) wins over
   /// `danger`.
   interface ProfileAction {
@@ -1611,6 +1625,22 @@ declare namespace Phoenix {
       /// Makes the row a submenu of these. Desktop shows a native submenu, or the rows inline on a
       /// build without one to copy; phones ignore it for now and need `onPress`.
       children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];
+    }): Remover;
+    /// The native context menus `addContextMenuItem` can join on this build, read from the
+    /// running binary. Desktop only, and any menu can be missing from a given build.
+    menus?: Menus;
+    /// An item at the end of a native right-click menu, after a separator. `visible` runs each
+    /// time the menu is built and must answer synchronously, since a promise counts as `true`.
+    /// The menu closes on press. Desktop only; `menus.message` takes the same items as
+    /// `addMessageAction`.
+    addContextMenuItem?<C>(options: {
+      menu: Sig<C>;
+      label: string;
+      icon?: Icon;
+      danger?: boolean;
+      priority?: number;
+      visible?(ctx: C): boolean;
+      onPress(ctx: C): void;
     }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
