@@ -852,6 +852,17 @@ fn plain(id: u64) -> bool {
    UNHIGHLIGHTED.with_borrow(|plain| plain.contains(&id))
 }
 
+fn view_history(id: u64) {
+   let Some(entry) = logged(id) else {
+      return;
+   };
+   let tabs = history_tabs(id, &entry);
+   let newest = u32::try_from(tabs.len().saturating_sub(1)).unwrap_or(0);
+   if let Err(err) = open_tabs("Message Edit History", &tabs, newest) {
+      write(Level::Warn, &format!("opening the edit history: {err:?}"));
+   }
+}
+
 fn history_tabs(id: u64, entry: &Entry) -> Vec<Tab> {
    let sent = (id >> 22) + DISCORD_EPOCH_MS;
    let mut tabs = Vec::new();
@@ -1335,6 +1346,12 @@ impl Plugin for MessageLogger {
       })
    }
 
+   async fn history_pressed(tag: Hook, id: Snowflake) {
+      if tag == Hook::Message {
+         view_history(id);
+      }
+   }
+
    async fn discord_rewrite_response(
       tag: Hook,
       request: DiscordRequest,
@@ -1489,16 +1506,7 @@ impl Plugin for MessageLogger {
          return;
       };
       match tag {
-         Hook::ViewHistory => {
-            let Some(entry) = logged(id) else {
-               return;
-            };
-            let tabs = history_tabs(id, &entry);
-            let newest = u32::try_from(tabs.len().saturating_sub(1)).unwrap_or(0);
-            if let Err(err) = open_tabs("Message Edit History", &tabs, newest) {
-               write(Level::Warn, &format!("opening the edit history: {err:?}"));
-            }
-         },
+         Hook::ViewHistory => view_history(id),
          Hook::ToggleHighlight => {
             UNHIGHLIGHTED.with_borrow_mut(|plain| {
                if !plain.remove(&id) {

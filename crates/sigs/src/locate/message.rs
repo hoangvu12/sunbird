@@ -459,6 +459,20 @@ pub fn header_calls(ix: &Index<'_>, builders: &[usize]) -> Found<Vec<HeaderCall>
    Ok(calls)
 }
 
+/// Locates the calls to `edited_label` of [`BodyNodes`], which make the
+/// `(edited)` label after a message's current content, for a detour that
+/// reads no stack argument.
+pub fn edited_label_calls(ix: &Index<'_>, edited_label: usize) -> Found<Vec<usize>> {
+   if super::stack_arity(ix, &ix.func(edited_label)?).is_some() {
+      return Err(format!("the edited label builder {edited_label:#x} reads stack arguments"));
+   }
+   let sites = ix.call_sites(edited_label);
+   if sites.is_empty() {
+      return Err("no calls to the edited label builder".to_owned());
+   }
+   Ok(sites)
+}
+
 /// Where a node keeps its children, a `SmallVec` of `item`-byte children
 /// inside the node's `Rc`, found in the push `child_node` reaches.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]

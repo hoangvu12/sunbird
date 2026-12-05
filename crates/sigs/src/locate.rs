@@ -881,6 +881,21 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "edited label calls",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("arm64 draws no earlier versions".to_owned());
+         }
+         message::message_row(ix)
+            .and_then(|row| message::message_body(ix, row.func))
+            .and_then(|body| message::body_nodes(ix, &body))
+            .and_then(|nodes| message::edited_label_calls(ix, nodes.edited_label))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "node children",
       families: DESKTOP,
       run:      |ix| {

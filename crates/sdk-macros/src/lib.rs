@@ -423,7 +423,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       Handler {
          export:  "message-decoration-handler",
          grant:   None,
-         methods: &["decorate_message"],
+         methods: &["decorate_message", "history_pressed"],
          items:   quote! {
             /// How message `id` draws, for a decorator at `Decoration::Message`.
             fn decorate_message(
@@ -432,6 +432,10 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             ) -> Option<#handlers::message_decoration_handler::MessageDecoration> {
                None
             }
+
+            /// The "(edited)" label after message `id`'s current content, whose
+            /// versions this decorator gave, was pressed.
+            async fn history_pressed(_tag: Tag, _id: u64) {}
          },
          forward: quote! {
             impl #handlers::message_decoration_handler::Guest for SunbirdExports {
@@ -440,6 +444,13 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                   id: u64,
                ) -> Option<#handlers::message_decoration_handler::MessageDecoration> {
                   <#ty as Plugin>::decorate_message(Tag::try_from(tag).ok()?, id)
+               }
+
+               async fn history_pressed(tag: u32, id: u64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::history_pressed(tag, id).await;
                }
             }
          },

@@ -82,21 +82,67 @@ const fn grays_any(marks: &MessageDecoration) -> bool {
    marks.grayscale_media || !marks.grayscale_attachments.is_empty()
 }
 
-fn grays_picture(
-   marks: &MessageDecoration,
-   url: Option<&str>,
-   bounds: Bounds,
-   radii: Corners,
-) -> bool {
-   match url {
-      Some(url)
-         if attachment_id(url).is_some_and(|id| marks.grayscale_attachments.contains(&id)) =>
-      {
-         true
-      },
-      Some(url) => marks.grayscale_media && !AUTHOR_PATHS.iter().any(|path| url.contains(path)),
-      None => marks.grayscale_media && !looks_like_avatar(bounds, radii),
+struct Row {
+   message: u64,
+   marks:   Arc<MessageDecoration>,
+   removed_urls: Vec<String>,
+}
+
+impl Row {
+   fn removes(&self, url: &str) -> bool {
+      self.removed_urls.iter().any(|listed| same_picture(url, listed))
+         || attachment_id(url).is_some_and(|id| self.marks.grayscale_attachments.contains(&id))
    }
+
+   fn grays_picture(&self, url: Option<&str>, bounds: Bounds, radii: Corners) -> bool {
+      let marks = &self.marks;
+      match url {
+         Some(url) if self.removes(url) => true,
+         Some(url) => marks.grayscale_media && !AUTHOR_PATHS.iter().any(|path| url.contains(path)),
+         None => marks.grayscale_media && !looks_like_avatar(bounds, radii),
+      }
+   }
+}
+
+fn without_query(url: &str) -> &str {
+   url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Discord's external media proxy ends its URLs in `/https/{host}/{path}`.
+fn same_picture(painted: &str, listed: &str) -> bool {
+   let painted = without_query(painted);
+   painted == listed
+      || listed.split_once("://").is_some_and(|(scheme, rest)| {
+         painted
+            .strip_suffix(rest)
+            .and_then(|head| head.strip_suffix('/'))
+            .is_some_and(|head| head.ends_with(&format!("/{scheme}")))
+      })
+}
+
+fn listed_urls(message: u64, ids: &[u64]) -> Option<Vec<String>> {
+   #[derive(serde::Deserialize)]
+   struct Listed {
+      #[serde(default)]
+      attachments: Vec<Attachment>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Attachment {
+      id:        String,
+      url:       Option<String>,
+      proxy_url: Option<String>,
+   }
+   let listed = serde_json::from_str::<Listed>(&crate::rows::json(message)?).ok()?;
+   Some(
+      listed
+         .attachments
+         .into_iter()
+         .filter(|attachment| attachment.id.parse().is_ok_and(|id| ids.contains(&id)))
+         .flat_map(|attachment| [attachment.url, attachment.proxy_url])
+         .flatten()
+         .map(|url| without_query(&url).to_owned())
+         .collect(),
+   )
 }
 
 const AUTHOR_PATHS: &[&str] = &[
@@ -133,12 +179,13 @@ static DIV_PAINT: OnceLock<PaintFn> = OnceLock::new();
 static IMG_PAINT: OnceLock<PaintFn> = OnceLock::new();
 
 thread_local! {
-   static SCOPE: RefCell<Option<Arc<MessageDecoration>>> = const { RefCell::new(None) };
+   static SCOPE: RefCell<Option<Arc<Row>>> = const { RefCell::new(None) };
    static SOURCE: Cell<(*const u8, usize)> = const { Cell::new((ptr::null(), 0)) };
    /// The wrappers this thread built, by their `Drawable`'s address, which
    /// GPUI's element arena keeps until the frame is painted.
-   static WRAPPED: RefCell<VecDeque<(usize, Arc<MessageDecoration>)>> =
+   static WRAPPED: RefCell<VecDeque<(usize, Arc<Row>)>> =
       const { RefCell::new(VecDeque::new()) };
+   static PAINTED: RefCell<Vec<Painted>> = const { RefCell::new(Vec::new()) };
 }
 
 const MAX_WRAPPED: usize = 512;
@@ -154,6 +201,24 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
    let Some(marks) = crate::message_decoration::of(message).filter(|marks| grays_any(marks)) else {
       return;
    };
+   let ids = &marks.grayscale_attachments;
+   let removed_urls = if ids.is_empty() {
+      Vec::new()
+   } else {
+      let listed = listed_urls(message, ids);
+      crate::message_decoration::trace("media urls", message, || {
+         listed.as_ref().map_or_else(
+            || format!("removed attachments {ids:?}, the row's message JSON is unknown"),
+            |urls| format!("removed attachments {ids:?} listed at {urls:?}"),
+         )
+      });
+      listed.unwrap_or_default()
+   };
+   let scoped = Arc::new(Row {
+      message,
+      marks,
+      removed_urls,
+   });
    let Some(mut div) = gpui::v_stack(0.0) else {
       return;
    };
@@ -179,24 +244,52 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
       if wrapped.len() >= MAX_WRAPPED {
          wrapped.pop_front();
       }
-      wrapped.push_back((drawable, marks));
+      wrapped.push_back((drawable, scoped));
    });
 }
 
 unsafe extern "C" fn scoped_paint(this: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
    let orig = *DIV_PAINT.get().expect("wrappers exist only once DIV_PAINT is set");
-   let marks = WRAPPED.with_borrow(|wrapped| {
+   let row = WRAPPED.with_borrow(|wrapped| {
       wrapped
          .iter()
          .rev()
          .find(|(drawable, _)| *drawable == this as usize)
-         .map(|(_, marks)| Arc::clone(marks))
+         .map(|(_, row)| Arc::clone(row))
    });
-   let outer = SCOPE.replace(marks);
+   let outer = SCOPE.replace(row.clone());
+   let outer_painted = PAINTED.take();
    // SAFETY: the `Div` paint's own arguments, forwarded.
    let out = unsafe { orig(this, window, cx) };
+   let painted = PAINTED.replace(outer_painted);
    SCOPE.set(outer);
+   if let Some(row) = row.filter(|row| !row.marks.grayscale_attachments.is_empty()) {
+      trace_removed(&row, &painted);
+   }
    out
+}
+
+struct Painted {
+   url:                Option<String>,
+   removed_attachment: bool,
+}
+
+fn trace_removed(row: &Row, painted: &[Painted]) {
+   crate::message_decoration::trace("media", row.message, || {
+      let ids = &row.marks.grayscale_attachments;
+      let grayed = painted.iter().filter(|picture| picture.removed_attachment).count();
+      let urls: Vec<_> =
+         painted.iter().map(|picture| picture.url.as_deref().unwrap_or("no URL")).collect();
+      if grayed < ids.len() {
+         format!(
+            "grayscale attachment expected but not matched: {grayed} of {ids:?} grayed, \
+             listed at {:?}, painted {urls:?}",
+            row.removed_urls
+         )
+      } else {
+         format!("removed attachments {ids:?} grayed, painted {urls:?}")
+      }
+   });
 }
 
 unsafe extern "C" fn img_paint(this: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
@@ -264,13 +357,20 @@ unsafe fn grays(bounds: *const Bounds, clip: *const Bounds, radii: *const Corner
    // SAFETY: `paint_image` reads all three.
    let (bounds, clip, radii) = unsafe { (*bounds, *clip, *radii) };
    let marked = SCOPE.with_borrow(|scope| {
-      scope.as_ref().is_some_and(|marks| {
+      scope.as_ref().is_some_and(|row| {
          let (bytes, len) = SOURCE.get();
          let url = (!bytes.is_null())
             // SAFETY: the painting `Img` owns these bytes until its paint returns.
             .then(|| str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok())
             .flatten();
-         grays_picture(marks, url, bounds, radii)
+         if crate::message_decoration::tracing() && !row.marks.grayscale_attachments.is_empty() {
+            let picture = Painted {
+               url:                url.map(str::to_owned),
+               removed_attachment: url.is_some_and(|url| row.removes(url)),
+            };
+            PAINTED.with_borrow_mut(|painted| painted.push(picture));
+         }
+         row.grays_picture(url, bounds, radii)
       })
    });
    if !marked {
@@ -412,48 +512,80 @@ mod tests {
       assert_eq!(attachment_id("https://cdn.discordapp.com/emojis/44.webp"), None);
    }
 
+   fn row(marks: MessageDecoration, removed: &[&str]) -> Row {
+      Row {
+         message: 1,
+         marks:   Arc::new(marks),
+         removed_urls: removed.iter().map(|url| (*url).to_owned()).collect(),
+      }
+   }
+
    #[test]
    fn deleted_messages_gray_all_but_the_authors_pictures() {
-      let deleted = MessageDecoration {
-         grayscale_media: true,
-         ..MessageDecoration::default()
-      };
+      let deleted = row(
+         MessageDecoration {
+            grayscale_media: true,
+            ..MessageDecoration::default()
+         },
+         &[],
+      );
       let square = Corners([4.0; 4]);
-      assert!(grays_picture(
-         &deleted,
+      assert!(deleted.grays_picture(
          Some("https://cdn.discordapp.com/emojis/1.webp"),
          SQUARE,
          square
       ));
-      assert!(grays_picture(&deleted, None, SQUARE, square));
-      assert!(!grays_picture(
-         &deleted,
+      assert!(deleted.grays_picture(None, SQUARE, square));
+      assert!(!deleted.grays_picture(
          Some("https://cdn.discordapp.com/avatars/1/a.webp"),
          SQUARE,
          square
       ));
-      assert!(!grays_picture(&deleted, None, SQUARE, Corners([20.0; 4])));
+      assert!(!deleted.grays_picture(None, SQUARE, Corners([20.0; 4])));
    }
 
    #[test]
    fn removed_attachments_gray_alone() {
-      let edited = MessageDecoration {
-         grayscale_attachments: vec![22],
-         ..MessageDecoration::default()
-      };
+      let edited = row(
+         MessageDecoration {
+            grayscale_attachments: vec![22],
+            ..MessageDecoration::default()
+         },
+         &[],
+      );
       let square = Corners([0.0; 4]);
-      assert!(grays_picture(
-         &edited,
+      assert!(edited.grays_picture(
          Some("https://cdn.discordapp.com/attachments/1/22/a.png"),
          SQUARE,
          square
       ));
-      assert!(!grays_picture(
-         &edited,
+      assert!(!edited.grays_picture(
          Some("https://cdn.discordapp.com/attachments/1/23/b.png"),
          SQUARE,
          square
       ));
-      assert!(!grays_picture(&edited, None, SQUARE, square));
+      assert!(!edited.grays_picture(None, SQUARE, square));
+   }
+
+   #[test]
+   fn removed_attachments_gray_at_any_listed_url() {
+      let edited = row(
+         MessageDecoration {
+            grayscale_attachments: vec![22],
+            ..MessageDecoration::default()
+         },
+         &["https://example.com/pics/b.png"],
+      );
+      let square = Corners([0.0; 4]);
+      for painted in [
+         "https://example.com/pics/b.png",
+         "https://example.com/pics/b.png?width=400&height=300",
+         "https://images-ext-1.discordapp.net/external/abc/https/example.com/pics/b.png",
+      ] {
+         assert!(edited.grays_picture(Some(painted), SQUARE, square), "{painted}");
+      }
+      for painted in ["https://example.com/pics/a.png", "https://example.com/pics/b.png.bak"] {
+         assert!(!edited.grays_picture(Some(painted), SQUARE, square), "{painted}");
+      }
    }
 }

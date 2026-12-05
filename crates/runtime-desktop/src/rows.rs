@@ -31,7 +31,10 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
 ///
 /// `message` points to the live `Message` the row renders, for the call.
 pub unsafe fn rendering(message: *const u8, id: u64) {
-   if !crate::accessories::active() && !crate::members::HEADERS.active() {
+   if !crate::accessories::active()
+      && !crate::members::HEADERS.active()
+      && !crate::message_decoration::active()
+   {
       return;
    }
    let at = message.addr();

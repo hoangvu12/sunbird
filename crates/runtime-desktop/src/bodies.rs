@@ -154,6 +154,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if let Some(flex_col) = flex_col {
       let _ = ROOT.set(flex_col);
       log::info!("desktop bodies: earlier versions drawn first in the root made @ {root:#x}");
+      #[cfg(x86_desktop)]
+      if let Some(nodes) = NODES.get() {
+         crate::history_label::install(image, ix, nodes.edited_label as usize);
+      }
    }
    let (calls, children) = match locate_header(ix) {
       Ok(found) => found,
@@ -419,6 +423,11 @@ unsafe extern "C" fn root_detour(node: *mut c_void) -> *mut c_void {
    // SAFETY: runs inside the body builder, which made `root` and holds the
    // context.
    unsafe { versions_first(root, rendering) }
+}
+
+#[cfg(x86_desktop)]
+pub fn drawing_versions_of() -> Option<u64> {
+   BUILT.get().map(|built| built.message_id)
 }
 
 pub fn text_tint(message_id: u64) -> Option<u32> {

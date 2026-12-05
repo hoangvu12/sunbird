@@ -409,4 +409,7 @@ interface message-decoration-handler {
    /// Runs off Discord's UI threads but blocks a drawing worker, like `ui-handler.render`, so it
    /// answers from what the plugin already knows, and is asked again after `decorator.invalidate`.
    decorate-message: func(tag: u32, id: snowflake) -> option<message-decoration>;
+   /// The "(edited)" label after message `id`'s current content was pressed. Asked of the first
+   /// decorator by priority whose decoration of `id` has versions.
+   history-pressed: async func(tag: u32, id: snowflake);
 }

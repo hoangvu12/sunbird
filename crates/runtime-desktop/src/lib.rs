@@ -37,6 +37,8 @@ mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+#[cfg(x86_desktop)]
+mod history_label;
 mod holds;
 mod hover_bar;
 mod icons;

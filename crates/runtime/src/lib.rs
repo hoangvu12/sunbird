@@ -599,6 +599,13 @@ pub fn wasm_decorate_message(id: u64) -> MessageDecoration {
    wasm::decorations::decorate_message(id)
 }
 
+/// Runs the press on message `id`'s "(edited)" label in the plugin whose
+/// versions it draws. Blocks while asking, so call it off Discord's UI
+/// threads.
+pub fn wasm_history_pressed(id: u64) {
+   wasm::decorations::history_pressed(id);
+}
+
 /// Whether wasm action `action` shows for `message`, the message's JSON as
 /// Phoenix cached it. Blocks on its plugin, so call it off Discord's UI
 /// threads.

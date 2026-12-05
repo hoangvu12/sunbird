@@ -3,6 +3,7 @@
 //! drawing workers.
 
 use std::sync::{
+   Arc,
    Mutex,
    Weak,
    atomic::{
@@ -208,30 +209,12 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
 /// or trapped plugins add nothing.
 #[must_use]
 pub fn decorate_message(id: u64) -> MessageDecoration {
-   let mut asked = lock(&REGISTRATIONS)
-      .iter()
-      .filter(|registration| registration.decorator.decoration == Decoration::Message)
-      .map(|registration| {
-         (
-            registration.decorator.priority,
-            registration.session.clone(),
-            registration.tag,
-         )
-      })
-      .collect::<Vec<_>>();
-   asked.sort_by_key(|&(priority, ..)| priority);
    let mut merged = MessageDecoration::default();
-   for (_, session, tag) in asked {
+   for (session, tag) in message_decorators_by_priority() {
       let Some(session) = session.upgrade() else {
          continue;
       };
-      let answer = session.blocking(async |accessor, exports| {
-         match exports.message_decoration.as_ref() {
-            Some(handler) => handler.call_decorate_message(accessor, tag, id).await,
-            None => Ok(None),
-         }
-      });
-      let Some(Some(decoration)) = answer else {
+      let Some(decoration) = ask_decoration(&session, tag, id) else {
          continue;
       };
       if merged.versions.is_empty() {
@@ -259,6 +242,55 @@ pub fn decorate_message(id: u64) -> MessageDecoration {
    merged.grayscale_attachments.sort_unstable();
    merged.grayscale_attachments.dedup();
    merged
+}
+
+/// Tells the first decorator whose decoration of message `id` has versions
+/// that the message's "(edited)" label was pressed. Blocks while asking.
+pub fn history_pressed(id: u64) {
+   let drawing = message_decorators_by_priority().into_iter().find_map(|(session, tag)| {
+      let session = session.upgrade()?;
+      ask_decoration(&session, tag, id)
+         .is_some_and(|decoration| !decoration.versions.is_empty())
+         .then_some((session, tag))
+   });
+   let Some((session, tag)) = drawing else {
+      return;
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         let Some(handler) = instance.message_decoration.as_ref() else {
+            return Ok(());
+         };
+         handler.call_history_pressed(accessor, tag, id).await
+      })
+   }));
+}
+
+fn message_decorators_by_priority() -> Vec<(Weak<Session>, u32)> {
+   let mut asked = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == Decoration::Message)
+      .map(|registration| {
+         (
+            registration.decorator.priority,
+            registration.session.clone(),
+            registration.tag,
+         )
+      })
+      .collect::<Vec<_>>();
+   asked.sort_by_key(|&(priority, ..)| priority);
+   asked.into_iter().map(|(_, session, tag)| (session, tag)).collect()
+}
+
+fn ask_decoration(session: &Arc<Session>, tag: u32, id: u64) -> Option<handler::MessageDecoration> {
+   session
+      .blocking(async |accessor, exports| {
+         match exports.message_decoration.as_ref() {
+            Some(handler) => handler.call_decorate_message(accessor, tag, id).await,
+            None => Ok(None),
+         }
+      })
+      .flatten()
 }
 
 impl From<ui::Glyph> for Glyph {

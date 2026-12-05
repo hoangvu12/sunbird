@@ -45,7 +45,7 @@ static TRACED: LazyLock<Mutex<HashMap<(&'static str, u64), String>>> =
 /// Logs `state` of message `id` at `site` when `SUNBIRD_TRACE_BODIES=1` and
 /// it differs from what was last logged there.
 pub fn trace(site: &'static str, id: u64, state: impl FnOnce() -> String) {
-   if !*TRACING {
+   if !tracing() {
       return;
    }
    let state = state();
@@ -58,6 +58,10 @@ pub fn trace(site: &'static str, id: u64, state: impl FnOnce() -> String) {
    }
    log::info!("trace bodies: {site} {id}: {state}");
    traced.insert((site, id), state);
+}
+
+pub fn tracing() -> bool {
+   *TRACING
 }
 
 fn summary(decoration: Option<&MessageDecoration>) -> String {
@@ -75,7 +79,7 @@ fn summary(decoration: Option<&MessageDecoration>) -> String {
    )
 }
 
-fn active() -> bool {
+pub fn active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::Message)
 }
 
