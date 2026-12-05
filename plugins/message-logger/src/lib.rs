@@ -50,21 +50,36 @@ use sunbird::plugin::{
    },
    storage,
    types::{
+      Icon,
       Platform,
       Snowflake,
    },
    ui::{
+      Action,
+      ActionPlace,
+      ChannelAction,
+      Choice,
       Decorator,
+      KeptRows,
+      MessageAction,
+      MessageSurface,
+      Mounted,
       Piece,
       Rendered,
+      Tab,
+      add_channel_action,
+      add_message_action_at,
       decorate,
+      open_tabs,
       toast,
+      trim_message_rows,
    },
 };
 use sunbird_sdk::{
    Api,
    Decoration,
    Event,
+   MessageRow,
 };
 
 #[derive(sunbird_sdk::Settings)]
@@ -154,6 +169,11 @@ enum Hook {
    MessagesGet,
    DeleteConfirm,
    Restore,
+   ViewHistory,
+   ToggleHighlight,
+   ClearHistory,
+   Trim,
+   ClearChannel,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -193,6 +213,8 @@ struct Entry {
    #[json(default)]
    bot:         bool,
    message:     Option<String>,
+   #[json(default)]
+   pre_edited:  bool,
 }
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -208,6 +230,8 @@ struct SavedRow {
    #[json(default)]
    bot:         bool,
    message:     Option<String>,
+   #[json(default)]
+   pre_edited:  bool,
 }
 
 thread_local! {
@@ -216,6 +240,8 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static MENUS: RefCell<(Vec<Action>, Vec<Mounted>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+   static UNHIGHLIGHTED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 struct State {
@@ -367,6 +393,9 @@ fn remember(message: &Message) -> bool {
          return false;
       }
       let entry = state.slot(id);
+      if entry.message.is_none() && edited_timestamp(&snapshot).is_some() {
+         entry.pre_edited = true;
+      }
       if let Some(existing) = entry.message.as_deref()
          && (existing == snapshot || edited_timestamp(existing) > edited_timestamp(&snapshot))
       {
@@ -435,6 +464,7 @@ fn save() {
                author:      entry.author,
                bot:         entry.bot,
                message:     entry.message.clone(),
+               pre_edited:  entry.pre_edited,
             }
          })
          .collect::<Vec<_>>();
@@ -545,6 +575,7 @@ fn bind(id: Option<u64>) {
             author: row.author,
             bot,
             message,
+            pre_edited: row.pre_edited,
          });
       }
    });
@@ -674,6 +705,198 @@ fn clear_saved() {
       return;
    }
    toast("Cleared the saved history");
+}
+
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const UNLOGGED: &str = "This edit state was not logged so it can't be displayed.";
+
+fn add_menus() -> Result<(), String> {
+   let row = |label: &str, icon: Option<&str>, danger| {
+      Choice {
+         label: label.to_owned(),
+         icon: icon.map(|icon| Icon::Mana(icon.to_owned())),
+         danger,
+      }
+   };
+   let at_end = |tag: Hook, priority, row| {
+      add_message_action_at(
+         tag.into(),
+         &MessageAction {
+            row,
+            priority,
+            conditional: true,
+            children: Vec::new(),
+         },
+         ActionPlace::End,
+      )
+   };
+   let mut actions = vec![
+      at_end(
+         Hook::ViewHistory,
+         0,
+         row("View Edit History", Some("Pencil"), false),
+      )?,
+      at_end(
+         Hook::ToggleHighlight,
+         1,
+         row("Toggle Deleted Highlight", Some("Eye"), false),
+      )?,
+      at_end(
+         Hook::ClearHistory,
+         2,
+         row("Clear Message History", Some("Clock"), true),
+      )?,
+   ];
+   actions.extend(
+      add_channel_action(Hook::ClearChannel.into(), &ChannelAction {
+         row:         row("Clear Message Log", None, true),
+         priority:    0,
+         conditional: true,
+      })
+      .ok(),
+   );
+   let trims = trim_message_rows(Hook::Trim.into())
+      .ok()
+      .into_iter()
+      .collect();
+   MENUS.set((actions, trims));
+   Ok(())
+}
+
+fn logged(id: u64) -> Option<Entry> {
+   let options = Options::load();
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .get(&id)
+         .filter(|entry| !excluded_entry(&options, entry, state.account))
+         .cloned()
+   })
+}
+
+fn plain(id: u64) -> bool {
+   UNHIGHLIGHTED.with_borrow(|plain| plain.contains(&id))
+}
+
+fn redraw(id: u64) {
+   for decorator in [&HISTORY, &DELETED] {
+      decorator.with_borrow(|decorator| {
+         if let Some(decorator) = decorator.as_ref() {
+            decorator.invalidate(Some(id));
+         }
+      });
+   }
+}
+
+fn history_tabs(id: u64, entry: &Entry) -> Vec<Tab> {
+   let sent = (id >> 22) + DISCORD_EPOCH_MS;
+   let mut tabs = Vec::new();
+   if entry.pre_edited {
+      tabs.push(Tab {
+         label:       clock(sent),
+         content:     String::new(),
+         unavailable: Some(UNLOGGED.to_owned()),
+      });
+   }
+   let label = |since: Option<u64>| since.map_or_else(|| "Earlier".to_owned(), clock);
+   let mut current_since = (!entry.pre_edited).then_some(sent);
+   for edit in entry.changes.iter().filter(|change| !change.removed) {
+      tabs.push(Tab {
+         label:       label(current_since),
+         content:     edit.text.clone(),
+         unavailable: None,
+      });
+      current_since = Some(edit.at);
+   }
+   tabs.push(Tab {
+      label:       label(current_since),
+      content:     entry.content.clone(),
+      unavailable: None,
+   });
+   tabs
+}
+
+fn without_files(message: &str, removed: &[&str]) -> Option<String> {
+   let message = sunbird::plugin::json::Value::parse(message)?;
+   let attachments = message.get("attachments")?.items();
+   let count = attachments.len();
+   let kept = attachments
+      .into_iter()
+      .filter(|attachment| {
+         attachment
+            .get("filename")
+            .and_then(|name| name.text())
+            .is_none_or(|name| !removed.contains(&name.as_str()))
+      })
+      .collect::<Vec<_>>();
+   if kept.len() == count {
+      return None;
+   }
+   message.set("attachments", &kept.to_json());
+   Some(message.to_text())
+}
+
+fn clear_message(id: u64) {
+   let Some(entry) = STATE.with_borrow_mut(|state| state.seen.remove(&id)) else {
+      return;
+   };
+   UNHIGHLIGHTED.with_borrow_mut(|plain| plain.remove(&id));
+   if entry.deleted_at.is_some() {
+      if let Some(channel) = entry.channel {
+         let guild = entry
+            .guild
+            .map(|guild| format!(",\"guild_id\":\"{guild}\""))
+            .unwrap_or_default();
+         let gone = format!("{{\"id\":\"{id}\",\"channel_id\":\"{channel}\"{guild}}}");
+         if enqueue(Event::MessageDelete.name(), &gone).is_err() {
+            write(Level::Warn, "Could not remove a cleared deleted message");
+         }
+      }
+      redraw(id);
+      return;
+   }
+   let names = entry
+      .changes
+      .iter()
+      .filter(|change| change.removed)
+      .flat_map(|change| change.text.split(", "))
+      .collect::<Vec<_>>();
+   let current = entry
+      .message
+      .as_deref()
+      .and_then(|message| without_files(message, &names));
+   if let Some(current) = &current
+      && enqueue(Event::MessageUpdate.name(), current).is_err()
+   {
+      write(
+         Level::Warn,
+         "Could not take removed attachments off a message",
+      );
+   }
+   STATE.with_borrow_mut(|state| {
+      *state.slot(id) = Entry {
+         changes: Vec::new(),
+         message: current.or(entry.message),
+         pre_edited: false,
+         ..entry
+      };
+   });
+   redraw(id);
+}
+
+fn clear_channel(channel: u64) {
+   let ids = STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| entry.channel == Some(channel) && has_history(entry))
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>()
+   });
+   for id in ids {
+      clear_message(id);
+   }
+   save();
 }
 
 fn query_pairs(request: &DiscordRequest) -> Vec<(String, String)> {
@@ -815,6 +1038,7 @@ impl Plugin for MessageLogger {
       });
       INTERCEPTORS.set(vec![messages_get, delete_confirm]);
       HOOKS.set(hooks);
+      add_menus()?;
 
       define_settings();
       read_account();
@@ -950,6 +1174,7 @@ impl Plugin for MessageLogger {
                }
                entry.message = slim_json(&message, entry.message.as_deref());
                entry.changes = changes.clone();
+               entry.pre_edited |= old.is_none();
             });
             if old.is_some() {
                HISTORY.with_borrow(|decorator| {
@@ -1041,7 +1266,7 @@ impl Plugin for MessageLogger {
             Some(Rendered {
                pieces: vec![Piece {
                   text,
-                  color: if entry.deleted_at.is_some() {
+                  color: if entry.deleted_at.is_some() && !plain(id) {
                      Some(RED)
                   } else {
                      None
@@ -1052,7 +1277,7 @@ impl Plugin for MessageLogger {
             })
          },
          Hook::Deleted => {
-            let at = entry.deleted_at?;
+            let at = entry.deleted_at.filter(|_| !plain(id))?;
             Some(Rendered {
                pieces: vec![Piece {
                   text:  format!("Deleted · {}", clock(at)),
@@ -1205,6 +1430,86 @@ impl Plugin for MessageLogger {
       if key == "clearSaved" {
          clear_saved();
       }
+   }
+
+   fn action_visible(tag: Hook, message: &Message) -> bool {
+      let Some(entry) = message.id().and_then(logged) else {
+         return false;
+      };
+      match tag {
+         Hook::ViewHistory => entry.changes.iter().any(|change| !change.removed),
+         Hook::ToggleHighlight => entry.deleted_at.is_some(),
+         Hook::ClearHistory => has_history(&entry),
+         _ => false,
+      }
+   }
+
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id() else {
+         return;
+      };
+      match tag {
+         Hook::ViewHistory => {
+            let Some(entry) = logged(id) else {
+               return;
+            };
+            let tabs = history_tabs(id, &entry);
+            let newest = u32::try_from(tabs.len().saturating_sub(1)).unwrap_or(0);
+            if let Err(err) = open_tabs("Message Edit History", &tabs, newest) {
+               write(Level::Warn, &format!("opening the edit history: {err:?}"));
+            }
+         },
+         Hook::ToggleHighlight => {
+            UNHIGHLIGHTED.with_borrow_mut(|plain| {
+               if !plain.remove(&id) {
+                  plain.insert(id);
+               }
+            });
+            redraw(id);
+         },
+         Hook::ClearHistory => {
+            clear_message(id);
+            save();
+         },
+         _ => {},
+      }
+   }
+
+   fn message_rows(_tag: Hook, surface: MessageSurface, message: &Message) -> KeptRows {
+      if !message
+         .id()
+         .and_then(logged)
+         .is_some_and(|entry| entry.deleted_at.is_some())
+      {
+         return KeptRows::All;
+      }
+      let rows: &[MessageRow] = match surface {
+         MessageSurface::Menu => {
+            &[
+               MessageRow::CopyText,
+               MessageRow::CopyLink,
+               MessageRow::Tts,
+               MessageRow::CopyId,
+            ]
+         },
+         MessageSurface::HoverBar => &[MessageRow::More],
+      };
+      KeptRows::Only(rows.iter().map(|row| row.name().to_owned()).collect())
+   }
+
+   fn channel_action_visible(_tag: Hook, channel: u64) -> bool {
+      let options = Options::load();
+      STATE.with_borrow(|state| {
+         state.seen.values().any(|entry| {
+            entry.channel == Some(channel)
+               && has_history(entry)
+               && !excluded_entry(&options, entry, state.account)
+         })
+      })
+   }
+
+   async fn channel_action(_tag: Hook, channel: u64) {
+      clear_channel(channel);
    }
 }
 
