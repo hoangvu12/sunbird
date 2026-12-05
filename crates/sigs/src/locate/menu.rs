@@ -818,53 +818,72 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
    })
 }
 
-/// The call after `build_fn` in a caller, `extend(dst, &mut built)`, that
-/// moves the menu's items onto the end of a `Vec<MenuItem>` the caller filled
-/// first, the quick reaction row.
+/// The calls after `build_fn` in its callers, `extend(dst, src)`, that move
+/// the menu's items, or a vec mapped from them, onto the end of a
+/// `Vec<MenuItem>` the caller filled first, the quick reaction row.
+///
+/// `extend` is the callee of the one caller that passes the built vec itself
+/// as `src`; the other callers reach the same callee a few calls later.
 #[cfg(desktop_locators)]
-pub fn menu_prepend(ix: &Index<'_>, build_fn: usize) -> Found<usize> {
-   const AFTER: usize = 8;
+pub fn menu_prepends(ix: &Index<'_>, build_fn: usize) -> Found<Vec<usize>> {
+   const NEXT: usize = 8;
+   const LATER: usize = 64;
    const SMALL: usize = 0x80;
    let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Err("ISA has no argument registers".to_owned());
    };
-   let mut sites = Vec::new();
-   for call in ix.call_sites(build_fn) {
-      let Some(caller) = ix.function(call) else {
-         continue;
-      };
-      let steps = caller.flat_steps();
-      let Some(at) = steps.iter().position(|step| step.at == call) else {
-         continue;
-      };
-      let into = |reg: Reg, step: &Step| match step.op {
-         Op::Offset {
-            reg: to,
-            base,
-            offset,
-         } if to == reg => Some((base, offset)),
-         _ => None,
-      };
-      let Some(built) = steps[..at].iter().rev().find_map(|step| into(first, step)) else {
+   let into = |reg: Reg, step: &Step| match step.op {
+      Op::Offset {
+         reg: to,
+         base,
+         offset,
+      } if to == reg => Some((base, offset)),
+      _ => None,
+   };
+   let callers = ix
+      .call_sites(build_fn)
+      .into_iter()
+      .filter_map(|call| {
+         let steps = ix.function(call)?.flat_steps();
+         let at = steps.iter().position(|step| step.at == call)?;
+         Some((steps, at))
+      })
+      .collect::<Vec<_>>();
+   let mut extends = Vec::new();
+   for (steps, at) in &callers {
+      let Some(built) = steps[..*at].iter().rev().find_map(|step| into(first, step)) else {
          continue;
       };
       let mut src = None;
-      for step in steps[at + 1..].iter().take(AFTER) {
+      for step in steps[at + 1..].iter().take(NEXT) {
          if let Some(offset) = into(second, step) {
             src = Some(offset);
          }
          if let Op::Call(callee) = step.op {
-            let extends = ix.func(callee).is_ok_and(|func| {
+            let small = ix.func(callee).is_ok_and(|func| {
                func.size() <= SMALL && super::stack_arity(ix, &func).is_none()
             });
-            if src == Some(built) && extends {
-               sites.push(step.at);
+            if src == Some(built) && small {
+               extends.push(callee);
             }
             break;
          }
       }
    }
-   one("call extending a menu with its items", &sites)
+   extends.sort_unstable();
+   extends.dedup();
+   let extend = one("vec extend taking a built menu", &extends)?;
+   let sites = callers
+      .iter()
+      .filter_map(|(steps, at)| {
+         steps[at + 1..]
+            .iter()
+            .take(LATER)
+            .find(|step| step.op == Op::Call(extend))
+            .map(|step| step.at)
+      })
+      .collect::<Vec<_>>();
+   Ok(sites)
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

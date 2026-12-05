@@ -16,7 +16,10 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::locate::{
    header,
-   message,
+   message::{
+      self,
+      NodeChildren,
+   },
 };
 
 use self::markdown::{
@@ -50,6 +53,9 @@ const FLEX_WRAP: u8 = 1;
 const ALIGN_BASELINE: u8 = 5;
 const EDITED: &str = "(edited)";
 const MAX_VERSIONS: usize = 50;
+const HEADER_ARGS: usize = 16;
+/// `Rc<T>` keeps its value after its strong and weak counts.
+const RC_VALUE: usize = 2 * size_of::<usize>();
 
 type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
 type NodeFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -62,6 +68,24 @@ type PushTextFn = unsafe extern "C" fn(*mut c_void, *mut SharedString) -> *mut c
 type StyleMutFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 /// Moves both strings in.
 type EditedLabelFn = unsafe extern "C" fn(*mut RawVec, *mut RawVec, *const c_void) -> *mut c_void;
+type HeaderFn = unsafe extern "C" fn(
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut c_void;
 
 struct Nodes {
    new:          NodeNewFn,
@@ -77,6 +101,8 @@ struct Nodes {
 static NODES: OnceLock<Nodes> = OnceLock::new();
 static ROOT: OnceLock<NodeFn> = OnceLock::new();
 static CONTEXT_OFFSET: OnceLock<usize> = OnceLock::new();
+static HEADER: OnceLock<HeaderFn> = OnceLock::new();
+static CHILDREN: OnceLock<NodeChildren> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 struct Rendering {
@@ -86,8 +112,18 @@ struct Rendering {
    context:           *const c_void,
 }
 
+/// The body builder's root and the versions column put first in it, and the
+/// header it then made.
+#[derive(Clone, Copy)]
+struct Built {
+   root:   *mut c_void,
+   column: *mut c_void,
+   header: *mut c_void,
+}
+
 thread_local! {
    static RENDERING: Cell<Option<Rendering>> = const { Cell::new(None) };
+   static BUILT: Cell<Option<Built>> = const { Cell::new(None) };
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -112,6 +148,49 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let _ = ROOT.set(flex_col);
       log::info!("desktop bodies: earlier versions drawn first in the root made @ {root:#x}");
    }
+   match locate_header(ix) {
+      Ok((sites, children)) => {
+         let _ = CHILDREN.set(children);
+         for site in sites {
+            // SAFETY: as above; the site calls the header builder, whose
+            // arguments the locator counted and the detour forwards.
+            let header = unsafe {
+               crate::hook_call::<HeaderFn>(
+                  image,
+                  site,
+                  header_detour as *const () as usize,
+                  "desktop bodies",
+               )
+            };
+            if let Some(header) = header {
+               let _ = HEADER.set(header);
+               log::info!(
+                  "desktop bodies: earlier versions drawn after the header made @ {site:#x}"
+               );
+            }
+         }
+      },
+      Err(err) => log::warn!("desktop bodies: {err}, drawing earlier versions above headers"),
+   }
+}
+
+fn locate_header(ix: &crate::located::LazyIndex<'_>) -> Result<(Vec<usize>, NodeChildren), String> {
+   let row = crate::located::MESSAGE_ROW.get(ix)?;
+   let body = crate::located::get("message::message_body", || {
+      message::message_body(ix, row.func)
+   })?;
+   let header = crate::located::get("header::message_header", || header::message_header(ix))?;
+   let builders = header.sites.iter().map(|site| site.builder).collect::<Vec<_>>();
+   let found = crate::located::get("message::body_header", || {
+      message::body_header(ix, &body, &builders)
+   })?;
+   if found.arity.is_some_and(|arity| arity > HEADER_ARGS) {
+      return Err(format!("the header builder reads {:?} arguments", found.arity));
+   }
+   let children = crate::located::get("message::node_children", || {
+      message::node_children(ix, header.child_node)
+   })?;
+   Ok((found.sites, children))
 }
 
 fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize, usize), String> {
@@ -144,12 +223,12 @@ fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<(Nodes, usize, usize), S
 /// # Safety
 ///
 /// `config` is null or the body builder's live config.
-pub unsafe fn building_with_versions<R>(
+pub unsafe fn building_with_versions(
    message_id: u64,
    config: *const c_void,
    default_text_rgba: Option<u32>,
-   build: impl FnOnce() -> R,
-) -> R {
+   build: impl FnOnce() -> *mut c_void,
+) -> *mut c_void {
    let context = match CONTEXT_OFFSET.get() {
       // SAFETY: the config keeps the label's context at the decoded offset.
       Some(&offset) if !config.is_null() => unsafe {
@@ -165,9 +244,107 @@ pub unsafe fn building_with_versions<R>(
       default_text_rgba,
       context,
    }));
+   let outer_built = BUILT.take();
    let out = build();
+   if let Some(built) = BUILT.take().filter(|built| !built.header.is_null())
+      && let Some(children) = CHILDREN.get()
+   {
+      // SAFETY: `built` is from the builder that just returned `out`.
+      let moved = unsafe { after_header(out, built, children) };
+      crate::message_decoration::trace("header", message_id, || {
+         match moved {
+            Ok(at) => format!("versions moved after the header, child {at}"),
+            Err(why) => format!("versions left first: {why}"),
+         }
+      });
+   }
    RENDERING.set(outer);
+   BUILT.set(outer_built);
    out
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn header_detour(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+   s6: usize,
+   s7: usize,
+   s8: usize,
+   s9: usize,
+   s10: usize,
+   s11: usize,
+) -> *mut c_void {
+   let Some(original) = HEADER.get() else {
+      return std::ptr::null_mut();
+   };
+   // SAFETY: the call's own arguments, forwarded verbatim.
+   let header = unsafe {
+      original(a0, a1, a2, a3, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11)
+   };
+   if let Some(built) = BUILT.get()
+      && built.header.is_null()
+   {
+      BUILT.set(Some(Built { header, ..built }));
+   }
+   header
+}
+
+/// Moves the versions column, the root's first child, to just after the
+/// header, and says where the header was.
+///
+/// # Safety
+///
+/// `built` is from the body builder that just returned `out`, and `at` is
+/// where its nodes keep their children.
+unsafe fn after_header(
+   out: *mut c_void,
+   built: Built,
+   at: &NodeChildren,
+) -> Result<usize, &'static str> {
+   if out != built.root {
+      return Err("the builder returned another node");
+   }
+   // SAFETY: `root` is the live `Rc` the builder returned, its counts first and
+   // its value's children where the locator found them. Discord writes a node
+   // in place only while both counts are 1, as this does.
+   unsafe {
+      let counts = built.root.cast::<usize>();
+      if counts.read() != 1 || counts.add(1).read() != 1 {
+         return Err("the root is shared");
+      }
+      let value = built.root.cast::<u8>().add(RC_VALUE);
+      let capacity = value.add(at.capacity).cast::<usize>().read_unaligned();
+      let (items, len) = if capacity <= (at.capacity - at.data) / at.item {
+         (value.add(at.data), capacity)
+      } else {
+         (
+            value.add(at.data).cast::<*mut u8>().read_unaligned(),
+            value.add(at.len).cast::<usize>().read_unaligned(),
+         )
+      };
+      let node = |child: usize| {
+         items
+            .add(child * at.item + at.node)
+            .cast::<*mut c_void>()
+            .read_unaligned()
+      };
+      if len == 0 || node(0) != built.column {
+         return Err("the versions are not first");
+      }
+      let header = (1..len)
+         .find(|&child| node(child) == built.header)
+         .ok_or("the header is not a child of the root")?;
+      std::slice::from_raw_parts_mut(items, (header + 1) * at.item).rotate_left(at.item);
+      Ok(header)
+   }
 }
 
 unsafe extern "C" fn root_detour(node: *mut c_void) -> *mut c_void {
@@ -282,7 +459,13 @@ unsafe fn versions_first(root: *mut c_void, rendering: Rendering) -> *mut c_void
       crate::message_decoration::trace("versions", id, || {
          format!("drew {lines} of {} lines first", found.versions.len() - skip)
       });
-      (nodes.child)(root, column)
+      let root = (nodes.child)(root, column);
+      BUILT.set(Some(Built {
+         root,
+         column,
+         header: std::ptr::null_mut(),
+      }));
+      root
    }
 }
 

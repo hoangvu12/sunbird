@@ -426,6 +426,115 @@ pub fn body_nodes(ix: &Index<'_>, body: &MessageBody) -> Found<BodyNodes> {
    })
 }
 
+/// The calls making a message's header in the body builder and the layouts it
+/// hands messages to.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BodyHeader {
+   /// Each calls `header(..) -> node`, the same header builder.
+   pub sites: Vec<usize>,
+   /// The integer arguments the header builder reads, which a detour forwards.
+   pub arity: Option<usize>,
+}
+
+/// Locates [`BodyHeader`] from the header builders `builders` the name
+/// locator found.
+pub fn body_header(ix: &Index<'_>, body: &MessageBody, builders: &[usize]) -> Found<BodyHeader> {
+   let func = ix.func(body.func)?;
+   let layouts = func.calls();
+   let in_body = |site: usize| {
+      ix.function(site)
+         .is_some_and(|caller| caller.start == func.start || layouts.contains(&caller.start))
+   };
+   let found = builders
+      .iter()
+      .map(|&builder| {
+         let sites = ix.call_sites(builder).into_iter().filter(|&site| in_body(site));
+         (builder, sites.collect::<Vec<_>>())
+      })
+      .filter(|(_, sites)| !sites.is_empty())
+      .collect::<Vec<_>>();
+   let [(builder, sites)] = &found[..] else {
+      return Err(format!("header builders called in the body: {found:x?}"));
+   };
+   Ok(BodyHeader {
+      sites: sites.clone(),
+      arity: super::stack_arity(ix, &ix.func(*builder)?),
+   })
+}
+
+/// Where a node keeps its children, a `SmallVec` of `item`-byte children
+/// inside the node's `Rc`, found in the push `child_node` reaches.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeChildren {
+   /// The inline children, or the heap pointer once spilled.
+   pub data:     usize,
+   /// The length once spilled.
+   pub len:      usize,
+   /// The capacity once spilled, the length while inline.
+   pub capacity: usize,
+   pub item:     usize,
+   /// Where a child keeps its node.
+   pub node:     usize,
+}
+
+/// Locates [`NodeChildren`] from `child_node(node, child) -> node`, which
+/// passes the child to a callback that takes `&mut` of the node's value and
+/// pushes it.
+pub fn node_children(ix: &Index<'_>, child_node: usize) -> Found<NodeChildren> {
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
+   let steps = ix.func(child_node)?.flat_steps();
+   let node = steps
+      .iter()
+      .find_map(|step| match step.op {
+         Op::Store {
+            value: crate::index::Value::Reg(reg),
+            offset,
+            size: 8,
+            ..
+         } if reg == second => usize::try_from(offset).ok(),
+         _ => None,
+      })
+      .ok_or("child_node stores no child")?;
+   let callback = steps
+      .iter()
+      .find_map(|step| match step.op {
+         Op::Addr { target, .. } if ix.func(target).is_ok() => Some(target),
+         _ => None,
+      })
+      .ok_or("child_node passes no callback")?;
+   let &[_, push] = &ix.func(callback)?.calls()[..] else {
+      return Err(format!("{callback:#x} is no make_mut-then-push callback"));
+   };
+   let push = ix.func(push)?;
+   let mut offsets = Vec::new();
+   flow::follow(ix.isa, &push.flat_steps(), first, |step, holds| {
+      if let Op::Offset { base, offset, .. } | Op::Load { base, offset, .. } = step.op
+         && holds(base)
+         && let Ok(offset) = usize::try_from(offset)
+      {
+         offsets.push(offset);
+      }
+   });
+   offsets.sort_unstable();
+   offsets.dedup();
+   let &[data, len, capacity] = &offsets[..] else {
+      return Err(format!("{:#x} reads {offsets:x?} off its vec", push.start));
+   };
+   let item = capacity - data;
+   if !item.is_power_of_two() || item <= node {
+      return Err(format!("{item:#x}-byte children holding their node at {node:#x}"));
+   }
+   Ok(NodeChildren {
+      data,
+      len,
+      capacity,
+      item,
+      node,
+   })
+}
+
 fn style_flag(ix: &Index<'_>, func: usize) -> Option<usize> {
    const MOST: usize = 0x40;
    let func = ix.func(func).ok()?;

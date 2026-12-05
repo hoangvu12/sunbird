@@ -121,8 +121,9 @@ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 static EXTEND: OnceLock<ExtendFn> = OnceLock::new();
 
 thread_local! {
-   /// The rows the menu just built keeps, for the rows its caller puts above.
-   static BUILT_KEPT: Cell<Option<KeptRows>> = const { Cell::new(None) };
+   /// The message the menu was just built for and the rows it keeps, for the
+   /// rows its caller puts above.
+   static BUILT_KEPT: Cell<Option<(u64, KeptRows)>> = const { Cell::new(None) };
 }
 
 /// Snapshot of one registered `phoenix.ui.addMessageAction` item, read on the
@@ -575,23 +576,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.message_channel_offset,
       menu.layout,
    );
-   match crate::located::MENU_PREPEND.get(ix) {
-      // SAFETY: runs from `prepare` before Discord threads execute; the site
-      // calls `extend(dst, src)`, which the locator checked reads no stack
-      // argument.
-      Ok(site) => unsafe {
-         let extend = crate::hook_call::<ExtendFn>(
+   let sites = match crate::located::MENU_PREPENDS.get(ix) {
+      Ok(sites) => sites,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, keeping the rows above the menu");
+         return;
+      },
+   };
+   for site in sites {
+      // SAFETY: runs from `prepare` before Discord threads execute; every site
+      // calls the same `extend(dst, src)`, which the locator checked reads no
+      // stack argument.
+      let extend = unsafe {
+         crate::hook_call::<ExtendFn>(
             image,
             site,
             extend_detour as *const () as usize,
             "desktop context menu",
-         );
-         if let Some(extend) = extend {
-            let _ = EXTEND.set(extend);
-            log::info!("desktop context menu: trimming the rows above the menu @ {site:#x}");
-         }
-      },
-      Err(err) => log::warn!("desktop context menu: {err}, keeping the rows above the menu"),
+         )
+      };
+      if let Some(extend) = extend {
+         let _ = EXTEND.set(extend);
+         log::info!("desktop context menu: trimming the rows above the menu @ {site:#x}");
+      }
    }
 }
 
@@ -599,13 +606,56 @@ unsafe extern "C" fn extend_detour(above: *mut RawMenuVec, built: *mut RawMenuVe
    let Some(extend) = EXTEND.get() else {
       return;
    };
-   if let (Some(kept), Some(syms)) = (BUILT_KEPT.take(), MENU_SYMS.get())
+   let built_kept = BUILT_KEPT.take();
+   if let Some(syms) = MENU_SYMS.get()
       && !above.is_null()
    {
-      let _ = std::panic::catch_unwind(|| trim_rows(syms, above, &kept));
+      let _ = std::panic::catch_unwind(|| {
+         let Some((message_id, kept)) = built_kept else {
+            crate::message_decoration::trace("menu above", 0, || {
+               format!("untrimmed: {}", item_names(syms, above))
+            });
+            return;
+         };
+         let before = item_names(syms, above);
+         trim_rows(syms, above, &kept);
+         crate::message_decoration::trace("menu above", message_id, || {
+            format!(
+               "{before} -> {}, keeping only {:?} without {:?}",
+               item_names(syms, above),
+               kept.only,
+               kept.without
+            )
+         });
+      });
    }
    // SAFETY: the call's own arguments, forwarded.
    unsafe { extend(above, built) }
+}
+
+/// Each item of `vec` by its id, or by its tag when it has none.
+fn item_names(syms: &MenuSymbols, vec: *const RawMenuVec) -> String {
+   let size = syms.layout.size;
+   // SAFETY: `vec` is a live `Vec<MenuItem>` of `len` items `size` bytes apart.
+   let items = unsafe {
+      let (base, len) = ((*vec).ptr.cast::<u8>(), (*vec).len);
+      (0..len)
+         .map(|at| std::slice::from_raw_parts(base.add(at * size), size))
+         .collect::<Vec<_>>()
+   };
+   let names = items
+      .iter()
+      .map(|item| {
+         item_id(syms, item).map_or_else(
+            || {
+               let tag = item.get(..8).and_then(|tag| <[u8; 8]>::try_from(tag).ok());
+               format!("tag {:?}", tag.map(u64::from_le_bytes))
+            },
+            str::to_owned,
+         )
+      })
+      .collect::<Vec<_>>();
+   format!("[{}]", names.join(", "))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,7 +731,7 @@ unsafe extern "C" fn build_context_menu_detour(
       if TRIMMING.load(Ordering::Acquire) {
          let kept = kept_rows(Surface::Menu, message_id, channel_id);
          trim_rows(syms, sret, &kept);
-         BUILT_KEPT.set(Some(kept));
+         BUILT_KEPT.set(Some((message_id, kept)));
       }
       if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
          append_plugin_actions(syms, sret, message_id, channel_id);

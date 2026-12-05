@@ -401,6 +401,41 @@ fn edited_timestamp(snapshot: &str) -> Option<String> {
    }
 }
 
+/// Milliseconds since the Unix epoch of an ISO 8601 time like Discord's
+/// `2026-12-05T11:41:23.123000+00:00`.
+fn iso_ms(text: &str) -> Option<u64> {
+   let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+   let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+   let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+   let rest = text.get(19..)?;
+   let (fraction, zone) = match rest.strip_prefix('.') {
+      Some(after) => {
+         after.split_at(after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len()))
+      },
+      None => ("", rest),
+   };
+   let millis = format!("{fraction:0<3}").get(..3)?.parse::<i64>().ok()?;
+   let offset = match zone {
+      "" | "Z" => 0,
+      _ => {
+         let sign = match zone.get(..1)? {
+            "+" => 1,
+            "-" => -1,
+            _ => return None,
+         };
+         sign * (zone.get(1..3)?.parse::<i64>().ok()? * 60 + zone.get(4..6)?.parse::<i64>().ok()?)
+      },
+   };
+   let shifted_year = if month <= 2 { year - 1 } else { year };
+   let era = shifted_year.div_euclid(400);
+   let year_of_era = shifted_year - era * 400;
+   let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+   let days = era * 146_097 + day_of_era - 719_468;
+   let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60;
+   u64::try_from(seconds * 1000 + millis).ok()
+}
+
 fn remember(message: &Message) -> bool {
    let (Some(id), Some(content), Some(snapshot)) =
       (message.id(), message.content(), slim_json(message, None))
@@ -1115,7 +1150,12 @@ impl Plugin for MessageLogger {
             }) {
                return Verdict::Keep;
             }
-            let at = now();
+            let at = message
+               .json()
+               .get("edited_timestamp")
+               .and_then(|edited| edited.text())
+               .and_then(|edited| iso_ms(&edited))
+               .unwrap_or_else(now);
             let mut removed = Vec::new();
             let mut gone = old
                .as_ref()

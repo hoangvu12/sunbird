@@ -260,8 +260,8 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
    Locator::new("menu::message_context_menu", |ix| {
       menu::message_context_menu(ix)
    });
-pub static MENU_PREPEND: Locator<usize> = Locator::new("menu::menu_prepend", |ix| {
-   menu::menu_prepend(ix, MESSAGE_CONTEXT_MENU.get(ix)?.build_fn)
+pub static MENU_PREPENDS: Locator<Vec<usize>> = Locator::new("menu::menu_prepends", |ix| {
+   menu::menu_prepends(ix, MESSAGE_CONTEXT_MENU.get(ix)?.build_fn)
 });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]

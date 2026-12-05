@@ -661,12 +661,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
-      name:     "menu prepend",
+      name:     "menu prepends",
       families: DESKTOP,
       run:      |ix| {
          menu::message_context_menu(ix)
-            .and_then(|menu| menu::menu_prepend(ix, menu.build_fn))
-            .map(|site| format!("{site:#x}"))
+            .and_then(|menu| menu::menu_prepends(ix, menu.build_fn))
+            .map(|sites| format!("{sites:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -864,6 +864,32 @@ pub const LOCATORS: &[Locator] = &[
             .and_then(|row| message::message_body(ix, row.func))
             .and_then(|body| message::body_nodes(ix, &body))
             .map(|nodes| format!("{nodes:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message body header",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("arm64 draws no earlier versions".to_owned());
+         }
+         let header = header::message_header(ix)?;
+         let builders = header.sites.iter().map(|site| site.builder).collect::<Vec<_>>();
+         message::message_row(ix)
+            .and_then(|row| message::message_body(ix, row.func))
+            .and_then(|body| message::body_header(ix, &body, &builders))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "node children",
+      families: DESKTOP,
+      run:      |ix| {
+         header::message_header(ix)
+            .and_then(|header| message::node_children(ix, header.child_node))
+            .map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
