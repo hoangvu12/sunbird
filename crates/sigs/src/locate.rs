@@ -22,6 +22,8 @@ pub mod counts;
 #[cfg(desktop_locators)]
 pub mod dismiss_stack;
 #[cfg(desktop_locators)]
+pub mod entity_menus;
+#[cfg(desktop_locators)]
 pub mod fields;
 #[cfg(desktop_locators)]
 pub mod favorite_media;
@@ -488,6 +490,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "build expiry",
       families: DESKTOP,
       run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "entity menus",
+      families: DESKTOP,
+      run:      |ix| {
+         let menus = entity_menus::entity_menus(ix)?;
+         for builder in [menus.guild, menus.role] {
+            entry_moved(ix.image, builder.addr)?;
+         }
+         Ok(format!("{menus:x?}"))
+      },
    },
    Locator {
       name:     "media fetch",
