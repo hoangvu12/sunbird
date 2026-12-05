@@ -205,14 +205,15 @@ pub struct Shared {
 /// The handler interfaces a plugin exports. Only `lifecycle` is required,
 /// the rest come with the grants whose worlds export them.
 pub struct Exports {
-   lifecycle:     handlers::lifecycle::Guest,
-   settings:      Option<handlers::settings_handler::Guest>,
-   ui:            Option<handlers::ui_handler::Guest>,
-   gateway:       Option<handlers::gateway_handler::Guest>,
-   rewrite:       Option<handlers::rewrite_handler::Guest>,
-   discord:       Option<handlers::discord_handler::Guest>,
-   discord_write: Option<handlers::discord_write_handler::Guest>,
-   messages:      Option<handlers::messages_handler::Guest>,
+   lifecycle:          handlers::lifecycle::Guest,
+   settings:           Option<handlers::settings_handler::Guest>,
+   ui:                 Option<handlers::ui_handler::Guest>,
+   message_decoration: Option<handlers::message_decoration_handler::Guest>,
+   gateway:            Option<handlers::gateway_handler::Guest>,
+   rewrite:            Option<handlers::rewrite_handler::Guest>,
+   discord:            Option<handlers::discord_handler::Guest>,
+   discord_write:      Option<handlers::discord_write_handler::Guest>,
+   messages:           Option<handlers::messages_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -232,14 +233,16 @@ impl Exports {
          };
       }
       Ok(Self {
-         lifecycle:     handlers::lifecycle::GuestIndices::new(pre)?.load(&mut *store, instance)?,
-         settings:      optional!(settings_handler),
-         ui:            optional!(ui_handler),
-         gateway:       optional!(gateway_handler),
-         rewrite:       optional!(rewrite_handler),
-         discord:       optional!(discord_handler),
-         discord_write: optional!(discord_write_handler),
-         messages:      optional!(messages_handler),
+         lifecycle:          handlers::lifecycle::GuestIndices::new(pre)?
+            .load(&mut *store, instance)?,
+         settings:           optional!(settings_handler),
+         ui:                 optional!(ui_handler),
+         message_decoration: optional!(message_decoration_handler),
+         gateway:            optional!(gateway_handler),
+         rewrite:            optional!(rewrite_handler),
+         discord:            optional!(discord_handler),
+         discord_write:      optional!(discord_write_handler),
+         messages:           optional!(messages_handler),
       })
    }
 }

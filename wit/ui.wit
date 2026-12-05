@@ -146,6 +146,17 @@ interface ui {
       tint: option<argb>,
    }
 
+   /// How a whole message draws, from `message-decoration-handler.decorate-message` for
+   /// decorators at `message`. Plugins' answers merge: a picture is gray when any plugin asks.
+   record message-decoration {
+      /// Every picture in the message (images, attachments, emoji, stickers, embed images) is
+      /// gray until hovered, as for a deleted message.
+      grayscale-media: bool,
+      /// These attachments are gray until hovered, as for ones an edit removed. Discord's
+      /// controls for removing an attachment don't apply to them.
+      grayscale-attachments: list<snowflake>,
+   }
+
    /// Dropping it takes the UI down.
    resource mounted;
 
@@ -229,6 +240,8 @@ interface ui {
    /// tag gets `dismissed` when the user closes it.
    open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
+   /// At `message` the decorator asks `message-decoration-handler.decorate-message` instead of
+   /// `ui-handler.render`.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
@@ -298,4 +311,13 @@ interface ui-handler {
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
    /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+interface message-decoration-handler {
+   use types.{snowflake};
+   use ui.{message-decoration};
+
+   /// How message `id` draws, for a decorator at `message`. Runs where `ui-handler.render` does,
+   /// so it answers from what the plugin already knows.
+   decorate-message: func(tag: u32, id: snowflake) -> option<message-decoration>;
 }

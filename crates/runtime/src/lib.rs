@@ -77,6 +77,7 @@ pub use platform::{
    Look,
    LookError,
    MenuEntry,
+   MessageDecoration,
    MountSlot,
    Notice,
    PageEvent,
@@ -581,6 +582,13 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
 #[must_use]
 pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
    wasm::decorations::render_one(decorator, id)
+}
+
+/// How every wasm decorator at [`Decoration::Message`] draws message `id`,
+/// merged. Blocks on each plugin, so call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_decorate_message(id: u64) -> MessageDecoration {
+   wasm::decorations::decorate_message(id)
 }
 
 /// Whether wasm action `action` shows for `message`, the message's JSON as

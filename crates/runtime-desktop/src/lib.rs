@@ -41,6 +41,8 @@ mod js;
 mod located;
 mod looks;
 pub mod mana_theme;
+#[cfg(x86_desktop)]
+mod media;
 mod members;
 mod message;
 mod modal;
@@ -382,6 +384,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("media", || media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
@@ -1403,6 +1407,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
+      Decoration::Message => {
+         #[cfg(x86_desktop)]
+         media::redecorate(id);
+      },
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

@@ -191,6 +191,17 @@ pub enum Decoration {
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
    ProfileSection,
+   /// How a whole message draws, by message id.
+   Message,
+}
+
+/// How wasm decorators at [`Decoration::Message`] draw one message, merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageDecoration {
+   /// Every picture in the message gray until hovered.
+   pub grayscale_media:       bool,
+   /// Attachments, by id, gray until hovered.
+   pub grayscale_attachments: Vec<u64>,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show

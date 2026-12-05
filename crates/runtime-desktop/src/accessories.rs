@@ -700,6 +700,8 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
    double_click::wrap_row(sret, message_id);
+   #[cfg(x86_desktop)]
+   crate::media::wrap_row(sret, message_id);
    if !active() {
       return;
    }

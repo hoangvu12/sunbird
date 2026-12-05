@@ -17,6 +17,7 @@ use wasmtime::component::Resource;
 use crate::{
    Decoration,
    Glyph,
+   MessageDecoration,
    Piece,
    Rendered,
    WasmDecorator,
@@ -37,7 +38,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static COUNTS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -49,6 +50,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ChannelEnd => 5,
       Decoration::ServerTooltip => 6,
       Decoration::ProfileSection => 7,
+      Decoration::Message => 8,
    }
 }
 
@@ -64,6 +66,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "message" => Decoration::Message,
       _ => return None,
    })
 }
@@ -193,6 +196,36 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       pieces,
       tint: rendered.tint,
    })
+}
+
+/// How every plugin decorating at [`Decoration::Message`] draws message `id`,
+/// merged. Busy, stopped or trapped plugins add nothing.
+#[must_use]
+pub fn decorate_message(id: u64) -> MessageDecoration {
+   let asked = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == Decoration::Message)
+      .map(|registration| (registration.session.clone(), registration.tag))
+      .collect::<Vec<_>>();
+   let mut merged = MessageDecoration::default();
+   for (session, tag) in asked {
+      let Some(session) = session.upgrade() else {
+         continue;
+      };
+      let answer = session.blocking(async |accessor, exports| {
+         match exports.message_decoration.as_ref() {
+            Some(handler) => handler.call_decorate_message(accessor, tag, id).await,
+            None => Ok(None),
+         }
+      });
+      if let Some(Some(decoration)) = answer {
+         merged.grayscale_media |= decoration.grayscale_media;
+         merged.grayscale_attachments.extend(decoration.grayscale_attachments);
+      }
+   }
+   merged.grayscale_attachments.sort_unstable();
+   merged.grayscale_attachments.dedup();
+   merged
 }
 
 impl From<ui::Glyph> for Glyph {

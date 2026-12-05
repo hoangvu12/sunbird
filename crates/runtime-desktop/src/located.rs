@@ -312,6 +312,14 @@ pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
       })?;
       locate::folder_icon::folder_grid(ix, img.new)
    });
+pub static MEDIA_PAINT: Locator<locate::media::MediaPaint> =
+   Locator::new("media::media_paint", |ix| {
+      let interactivity = GPUI_LAYOUTS.get(ix)?.div.interactivity_size;
+      let img = get("image::img_builders", || {
+         locate::image::img_builders(ix, interactivity)
+      })?;
+      locate::media::media_paint(ix, GPUI.get(ix)?.div_into_any, &img)
+   });
 
 /// Runs the slowest locators this build has no saved result for on every
 /// core, before any hook changes the code they read, so their call sites find
@@ -351,6 +359,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MESSAGE_ROW,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
+      #[cfg(x86_desktop)]
+      &MEDIA_PAINT,
    ];
    let missing = cache().as_ref().map(|cache| {
       locators

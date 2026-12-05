@@ -24,6 +24,7 @@ use std::{
 #[cfg(target_os = "macos")] use macos::Host as Os;
 #[cfg(target_os = "macos")] pub use macos::input;
 #[cfg(target_os = "macos")] pub use macos::redraw_windows;
+#[cfg(windows)] pub use webview::pointer;
 #[cfg(windows)] use windows::Host as Os;
 
 /// Self-contained HTML/JS/CSS companion dashboard for Desktop settings,
@@ -241,6 +242,22 @@ fn take_shortcut(shortcut: Shortcut) -> bool {
    SHORTCUT_HANDLER
       .get()
       .is_some_and(|handler| handler(shortcut))
+}
+
+static POINTER_HANDLER: OnceLock<fn()> = OnceLock::new();
+
+/// Calls `handler` each time the pointer moves over or leaves Discord's
+/// windows, on Discord's UI thread before Discord sees the move, so it must
+/// not wait. Only the first handler set counts. Windows only.
+pub fn set_pointer_handler(handler: fn()) {
+   let _ = POINTER_HANDLER.set(handler);
+}
+
+#[cfg(windows)]
+fn pointer_moved() {
+   if let Some(handler) = POINTER_HANDLER.get() {
+      handler();
+   }
 }
 
 /// Opens the Sunbird `DevTools` / Runtime Console in the default browser
