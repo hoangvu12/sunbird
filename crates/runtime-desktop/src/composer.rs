@@ -359,7 +359,8 @@ pub mod buttons {
    fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
       match CLICKABLE.get() {
          Some(found) => {
-            push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
+            let id = format!("{prefix}-{}", button.id);
+            push_any(&mut row, &mut tooltipped(cell, &id, &button.label, found));
             row
          },
          None => push_div(row, cell),
@@ -414,21 +415,19 @@ pub mod buttons {
       })
    }
 
-   /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
-   /// label as its tooltip above the button.
    fn tooltipped(
       cell: RawDiv,
-      button: &Button,
+      id: &str,
+      label: &str,
       found: &clickable::Clickable,
-      prefix: &str,
    ) -> RawAnyElement {
       type NewFn =
          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
-      let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
-      let mut label = gpui::SharedString::from_str(&button.label);
+      let id = gpui::intern_str(id);
+      let mut label = gpui::SharedString::from_str(label);
       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a
@@ -455,8 +454,12 @@ pub mod buttons {
    /// where Mana's `Clickable` was found.
    pub fn element(button: &Button) -> Option<RawAnyElement> {
       let cell = icon_button(button, 0.0)?;
+      with_tooltip(cell, &format!("sunbird-gif-{}", button.id), &button.label)
+   }
+
+   pub fn with_tooltip(cell: RawDiv, element_id: &str, text: &str) -> Option<RawAnyElement> {
       match CLICKABLE.get() {
-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
+         Some(found) => Some(tooltipped(cell, element_id, text, found)),
          None => gpui::div_any(cell),
       }
    }

@@ -173,8 +173,48 @@ interface ui {
       children: list<choice>,
    }
 
+   /// Where `add-message-action-at` puts a row.
+   enum action-place {
+      /// Below Discord's rows after a line, where `add-message-action` puts it.
+      own-group,
+      /// Under the last of Discord's rows, with no line between.
+      end,
+   }
+
    /// Dropping it takes the row down.
    resource action;
+
+   /// Where Discord draws its own rows for a message.
+   enum message-surface {
+      /// The message's menu.
+      menu,
+      /// The bar over a hovered message.
+      hover-bar,
+   }
+
+   /// Which of Discord's own rows a message keeps, by the names the SDK's `MessageRow` gives.
+   variant kept-rows {
+      all,
+      only(list<string>),
+      without(list<string>),
+   }
+
+   /// A row in the menu of a channel, thread or DM, under Discord's Mark As Read.
+   record channel-action {
+      row: choice,
+      priority: s32,
+      /// Asks `menu-handler.channel-action-visible` for each channel the menu opens on.
+      conditional: bool,
+   }
+
+   /// One tab of `open-tabs`.
+   record tab {
+      label: string,
+      /// Message markdown, drawn like a message's content.
+      content: string,
+      /// Why the tab can't be opened, shown as its tooltip. The tab is drawn dimmed.
+      unavailable: option<string>,
+   }
 
    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end` under
    /// its ends, like a song's elapsed and total time.
@@ -231,6 +271,16 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// `add-message-action` at `place`.
+   add-message-action-at: func(tag: u32, action: message-action, place: action-place) -> result<action, ui-error>;
+   /// Asks `menu-handler.message-rows` which of Discord's own rows each message keeps, as its menu
+   /// or hover bar is drawn. A row stays only where every plugin keeps it. Desktop only.
+   trim-message-rows: func(tag: u32) -> result<mounted, ui-error>;
+   /// Pressing the row sends `menu-handler.on-channel-action`. Desktop only.
+   add-channel-action: func(tag: u32, action: channel-action) -> result<action, ui-error>;
+   /// A dialog titled `title` with a bar of `tabs` and the picked tab's content under it,
+   /// `selected` picked first, like Discord's message edit history. Desktop only.
+   open-tabs: func(title: string, tabs: list<tab>, selected: u32) -> result<_, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.
@@ -298,4 +348,18 @@ interface ui-handler {
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
    /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+/// Kept apart from `ui-handler` so plugins built before it keep loading.
+interface menu-handler {
+   use types.{snowflake};
+   use ui.{message-surface, kept-rows};
+   use entities.{message};
+
+   /// Which of Discord's rows `message` keeps on `surface`, for `ui.trim-message-rows`. Asked on
+   /// Discord's UI thread every time it draws them, so it answers from what the plugin knows.
+   message-rows: func(tag: u32, surface: message-surface, message: borrow<message>) -> kept-rows;
+   /// Whether `conditional` channel action `tag` shows for `channel`, asked as its menu opens.
+   channel-action-visible: func(tag: u32, channel: snowflake) -> bool;
+   on-channel-action: async func(tag: u32, channel: snowflake);
 }

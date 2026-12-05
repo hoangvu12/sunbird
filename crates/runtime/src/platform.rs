@@ -398,17 +398,72 @@ pub struct ChoiceSpec {
    pub danger: bool,
 }
 
-/// A wasm plugin's row in the message long-press menu.
+/// Where a wasm plugin's action goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionPlace {
+   /// The message menu, below its own rows after a separator.
+   OwnGroup,
+   /// The message menu, under its last row.
+   End,
+   /// A channel's menu, pressed through [`crate::wasm_channel_press`].
+   Channel,
+}
+
+/// A wasm plugin's row in the message long-press menu, or at another
+/// [`ActionPlace`].
 #[derive(Clone, Debug)]
 pub struct WasmAction {
    pub id:          u64,
    pub plugin:      String,
    pub row:         ChoiceSpec,
    pub priority:    i32,
-   /// Shown only where [`crate::wasm_action_visible`] says so.
+   /// Shown only where [`crate::wasm_action_visible`], or for a channel
+   /// [`crate::wasm_channel_visible`], says so.
    pub conditional: bool,
    /// A submenu on Desktop.
    pub children:    Vec<ChoiceSpec>,
+   pub place:       ActionPlace,
+}
+
+/// Where Discord draws its own rows for a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+   Menu,
+   HoverBar,
+}
+
+/// Which of Discord's own rows a message keeps, by their element ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptRows {
+   /// `None` keeps every row but [`Self::without`].
+   pub only:    Option<Vec<String>>,
+   pub without: Vec<String>,
+}
+
+impl KeptRows {
+   #[must_use]
+   pub fn keeps(&self, row: &str) -> bool {
+      self
+         .only
+         .as_ref()
+         .is_none_or(|only| only.iter().any(|kept| kept == row))
+         && !self.without.iter().any(|dropped| dropped == row)
+   }
+
+   #[must_use]
+   pub const fn keeps_all(&self) -> bool {
+      self.only.is_none() && self.without.is_empty()
+   }
+}
+
+/// One tab of [`Platform::open_tabs`].
+#[derive(Clone, Debug)]
+pub struct TabSpec {
+   pub label:       String,
+   /// Message markdown.
+   pub content:     String,
+   /// Why the tab can't be opened, its tooltip.
+   pub unavailable: Option<String>,
 }
 
 /// Why a theme or font change did not happen.
@@ -750,7 +805,23 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Whether [`Self::action_added`] takes actions at `place`.
+   fn takes_actions(&self, place: ActionPlace) -> bool {
+      matches!(place, ActionPlace::OwnGroup | ActionPlace::End)
+   }
+
    fn action_added(&self, _action: &WasmAction) {}
+
+   /// Turns trimming Discord's own message rows on or off. On, each menu and
+   /// hover bar asks [`crate::wasm_kept_rows`].
+   fn trims(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Opens a dialog of `tabs` with `selected` picked.
+   fn open_tabs(&self, _title: &str, _tabs: &[TabSpec], _selected: usize) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn action_removed(&self, _action: &WasmAction) {}
 

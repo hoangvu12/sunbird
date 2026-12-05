@@ -2,10 +2,11 @@
 //! the derives expand to paths through this crate, so a plugin's
 //! `wit-bindgen` and allocator always match the SDK's.
 //!
-//! The interface passes gateway events, tweaks, API endpoints, mount slots and
-//! decoration places by name, so a new one never changes it and plugins built
-//! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows.
+//! The interface passes gateway events, tweaks, API endpoints, mount slots,
+//! Discord's message rows and decoration places by name, so a new one never
+//! changes it and plugins built before it keep loading. [`Event`], [`Tweak`],
+//! [`Api`], [`Slot`], [`MessageRow`] and [`Decoration`] type the names this SDK
+//! knows.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -152,6 +153,40 @@ names! {
       ServerList = "server-list",
       GifPicker = "gif-picker",
       SettingsPage = "settings-page",
+   }
+}
+
+names! {
+   /// Discord's own rows in a message's menu and hover bar, for `ui.trim-message-rows`.
+   MessageRow {
+      Reactions = "reactions",
+      AddReaction = "add-reaction",
+      Edit = "edit",
+      Reply = "reply",
+      Forward = "forward",
+      Thread = "thread",
+      CopyText = "copy-text",
+      Translate = "translate",
+      Pin = "pin",
+      Publish = "publish",
+      Bookmark = "bookmark",
+      Reminder = "reminder",
+      MarkUnread = "mark-unread",
+      CopyLink = "copy-link",
+      /// Speak Message.
+      Tts = "tts",
+      Delete = "delete",
+      Report = "report",
+      CopyImage = "copy-image",
+      SaveImage = "save-image",
+      CopyId = "copy-id",
+      /// The hover bar's quick reactions.
+      QuickReactions = "quick-reactions",
+      /// The hover bar's Add Reaction.
+      React = "react",
+      ViewThread = "view-thread",
+      /// The hover bar's More, which opens the menu.
+      More = "more",
    }
 }
 

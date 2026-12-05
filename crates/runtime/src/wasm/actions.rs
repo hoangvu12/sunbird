@@ -20,9 +20,12 @@ use wasmtime::component::{
 };
 
 use crate::{
+   ActionPlace,
    ChoiceSpec,
    Gesture,
    IconSpec,
+   KeptRows,
+   Surface,
    TapModifiers,
    WasmAction,
    wasm::{
@@ -91,20 +94,25 @@ impl Guest {
       &mut self,
       tag: u32,
       action: ui::MessageAction,
+      place: ActionPlace,
    ) -> Result<Resource<Action>, ui::UiError> {
       static NEXT: AtomicU64 = AtomicU64::new(1);
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if !platform.takes_actions(place) {
+         return Err(ui::UiError::NotOnThisPlatform);
+      }
       let action = WasmAction {
-         id:          NEXT.fetch_add(1, Ordering::Relaxed),
-         plugin:      self.plugin.name.clone(),
-         row:         self.choice(action.row)?,
-         priority:    action.priority,
+         id: NEXT.fetch_add(1, Ordering::Relaxed),
+         plugin: self.plugin.name.clone(),
+         row: self.choice(action.row)?,
+         priority: action.priority,
          conditional: action.conditional,
-         children:    action
+         children: action
             .children
             .into_iter()
             .map(|child| self.choice(child))
             .collect::<Result<_, _>>()?,
+         place,
       };
       let resource = self
          .table
@@ -117,6 +125,20 @@ impl Guest {
       });
       platform.action_added(&action);
       Ok(resource)
+   }
+
+   pub(crate) fn add_channel_action(
+      &mut self,
+      tag: u32,
+      action: ui::ChannelAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      let action = ui::MessageAction {
+         row:         action.row,
+         priority:    action.priority,
+         conditional: action.conditional,
+         children:    Vec::new(),
+      };
+      self.add_action(tag, action, ActionPlace::Channel)
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
@@ -245,6 +267,108 @@ pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<G
          ui::Gesture::Edit => Gesture::Edit,
       }
    })
+}
+
+#[derive(Clone)]
+struct Trim {
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static TRIMS: Mutex<Vec<Trim>> = Mutex::new(Vec::new());
+
+pub(crate) fn add_trim(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut trims = lock(&TRIMS);
+   if trims.is_empty() {
+      platform.trims(true).map_err(refusal)?;
+   }
+   trims.push(Trim { id, session, tag });
+   drop(trims);
+   Ok(())
+}
+
+pub(crate) fn remove_trim(id: u64) {
+   let mut trims = lock(&TRIMS);
+   trims.retain(|trim| trim.id != id);
+   if trims.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.trims(false);
+   }
+}
+
+#[must_use]
+pub fn kept_rows(surface: Surface, message: &str) -> KeptRows {
+   let trims = lock(&TRIMS).clone();
+   let surface = match surface {
+      Surface::Menu => ui::MessageSurface::Menu,
+      Surface::HoverBar => ui::MessageSurface::HoverBar,
+   };
+   let lease = lease_of(message);
+   let mut kept = KeptRows::default();
+   for trim in trims {
+      let Some(session) = trim.session.upgrade() else {
+         continue;
+      };
+      let root = lease.root();
+      let answer = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.menu.as_ref() else {
+            return Ok(ui::KeptRows::All);
+         };
+         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let borrowed = Resource::new_borrow(message.rep());
+         let rows = handler
+            .call_message_rows(accessor, trim.tag, surface, borrowed)
+            .await;
+         accessor.with(|mut access| access.get().table.delete(message))?;
+         rows
+      });
+      match answer {
+         Some(ui::KeptRows::Only(rows)) => {
+            kept.only = Some(match kept.only {
+               Some(only) => only.into_iter().filter(|row| rows.contains(row)).collect(),
+               None => rows,
+            });
+         },
+         Some(ui::KeptRows::Without(rows)) => kept.without.extend(rows),
+         Some(ui::KeptRows::All) | None => {},
+      }
+   }
+   lease.end();
+   kept
+}
+
+#[must_use]
+pub fn channel_visible(id: u64, channel: u64) -> bool {
+   let Some((session, tag)) = registered(id) else {
+      return false;
+   };
+   session
+      .blocking(async |accessor, exports| {
+         let Some(handler) = exports.menu.as_ref() else {
+            return Ok(false);
+         };
+         handler
+            .call_channel_action_visible(accessor, tag, channel)
+            .await
+      })
+      .unwrap_or(false)
+}
+
+pub fn channel_press(id: u64, channel: u64) {
+   let Some((session, tag)) = registered(id) else {
+      return;
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         let Some(handler) = instance.menu.as_ref() else {
+            return Ok(());
+         };
+         handler.call_on_channel_action(accessor, tag, channel).await
+      })
+   }));
 }
 
 const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapModifiers>) -> bool {

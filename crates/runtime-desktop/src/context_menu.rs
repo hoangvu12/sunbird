@@ -21,6 +21,7 @@ use std::{
       PoisonError,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -31,8 +32,11 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ActionPlace,
    ChoiceSpec,
    IconSpec,
+   KeptRows,
+   Surface,
    WasmAction,
    WasmTab,
 };
@@ -82,6 +86,7 @@ type WithIdFn =
 type WithIconFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u16) -> *mut RawMenuItem;
 type WithColorFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u8) -> *mut RawMenuItem;
 type VecPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
+type VecDropFn = unsafe extern "C" fn(*mut RawMenuVec);
 
 struct MenuSymbols {
    /// x86's [`BuildMenuFn`]; arm64 keeps its own in `arm64::ORIG`.
@@ -95,6 +100,7 @@ struct MenuSymbols {
    /// Not located on arm64, where danger items keep the default color.
    with_color:        Option<WithColorFn>,
    vec_push:          VecPushFn,
+   vec_drop:          Option<VecDropFn>,
    /// `MenuItem::Separator`'s tag, `None` when arm64's push doesn't decode.
    separator_tag:     Option<u64>,
    layout:            MenuLayout,
@@ -123,6 +129,7 @@ pub struct ActionMeta {
    /// The action whose submenu this one sits in.
    pub parent:      Option<u64>,
    pub owner:       Owner,
+   pub place:       ActionPlace,
 }
 
 /// Which engine runs an action.
@@ -238,6 +245,7 @@ pub fn wasm_added(action: &WasmAction) {
             action: action.id,
             child,
          },
+         place: action.place,
       }
    };
    let row = meta(&action.row, None, None);
@@ -267,6 +275,7 @@ pub fn tab_added(tab: &WasmTab) {
       has_visible: false,
       parent:      None,
       owner:       Owner::Tab(tab.id),
+      place:       ActionPlace::OwnGroup,
    };
    if let Ok(mut guard) = WASM_ACTIONS.write() {
       guard.push(row);
@@ -329,23 +338,27 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .spawn(move || {
             while let Ok(click) = rx.recv() {
                let owner = ACTIONS.read().ok().and_then(|actions| {
-                  Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
+                  let meta = actions.iter().find(|meta| meta.id == click.action)?;
+                  Some((meta.owner, meta.place))
                });
                match owner {
-                  Some(Owner::Wasm { action, child }) => {
+                  Some((Owner::Wasm { action, .. }, ActionPlace::Channel)) => {
+                     phoenix_runtime::wasm_channel_press(action, click.channel);
+                  },
+                  Some((Owner::Wasm { action, child }, _)) => {
                      phoenix_runtime::wasm_action_press(
                         action,
                         child,
                         &message_json(click.message, click.channel),
                      );
                   },
-                  Some(Owner::Tab(tab)) => {
+                  Some((Owner::Tab(tab), _)) => {
                      match author_of(&message_json(click.message, click.channel)) {
                         Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
                         None => phoenix_ui_desktop::toast("This message has no author to show"),
                      }
                   },
-                  Some(Owner::Js) => {
+                  Some((Owner::Js, _)) => {
                      if let Some(engine) = phoenix_runtime::engine() {
                         crate::js::ui::invoke_message_action(
                            &engine,
@@ -530,6 +543,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             .with_color
             .map(|func| std::mem::transmute::<usize, WithColorFn>(func)),
          vec_push:          std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
+         vec_drop:          menu
+            .vec_drop
+            .map(|func| std::mem::transmute::<usize, VecDropFn>(func)),
          separator_tag:     Some(layout::MENU_ITEM_SEPARATOR_TAG),
          layout:            menu.layout,
          id_offset:         None,
@@ -569,7 +585,9 @@ unsafe extern "C" fn build_context_menu_detour(
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
-   let wanted = ACTIVE_COUNT.load(Ordering::Acquire) > 0 || double_click::pending();
+   let wanted = ACTIVE_COUNT.load(Ordering::Acquire) > 0
+      || double_click::pending()
+      || TRIMMING.load(Ordering::Acquire);
    let (message_id, channel_id) = if wanted && !input.is_null() {
       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
       // decoded from `MessageContextMenu` and its permission check callee.
@@ -615,14 +633,125 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+   if message_id == 0 || sret.is_null() {
       return out;
    }
-
    let _ = std::panic::catch_unwind(|| {
-      append_plugin_actions(syms, sret, message_id, channel_id);
+      if TRIMMING.load(Ordering::Acquire) {
+         trim_rows(
+            syms,
+            sret,
+            &kept_rows(Surface::Menu, message_id, channel_id),
+         );
+      }
+      if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+         append_plugin_actions(syms, sret, message_id, channel_id);
+      }
    });
    out
+}
+
+static TRIMMING: AtomicBool = AtomicBool::new(false);
+
+pub fn can_trim() -> bool {
+   MENU_SYMS
+      .get()
+      .is_some_and(|syms| syms.vec_drop.is_some() && syms.id_offset.is_some())
+}
+
+pub fn set_trimming(on: bool) {
+   TRIMMING.store(on, Ordering::Release);
+}
+
+pub fn trimming() -> bool {
+   TRIMMING.load(Ordering::Acquire)
+}
+
+type KeptAnswer = (Surface, u64, std::time::Instant, KeptRows);
+
+/// Recent answers, since GPUI draws an open menu and a hovered message's bar
+/// every frame.
+static KEPT: Mutex<Vec<KeptAnswer>> = Mutex::new(Vec::new());
+
+pub fn kept_rows(surface: Surface, message_id: u64, channel_id: u64) -> KeptRows {
+   let cached = KEPT
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(on, id, at, _)| {
+         *on == surface && *id == message_id && at.elapsed() < MENU_MESSAGE_FRESH
+      })
+      .map(|(.., rows)| rows.clone());
+   if let Some(rows) = cached {
+      return rows;
+   }
+   let rows = phoenix_runtime::wasm_kept_rows(surface, &message_json(message_id, channel_id));
+   let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+   kept.retain(|(.., at, _)| at.elapsed() < MENU_MESSAGE_FRESH);
+   kept.push((surface, message_id, std::time::Instant::now(), rows.clone()));
+   rows
+}
+
+fn item_id<'a>(syms: &MenuSymbols, item: &'a [u8]) -> Option<&'a str> {
+   let tag = u64::from_le_bytes(item.get(..8)?.try_into().ok()?);
+   let at = match syms.submenu {
+      _ if tag == syms.layout.action_tag => syms.id_offset?,
+      Some(submenu) if tag == submenu.tag => {
+         (syms.id_offset? + submenu.props).checked_sub(syms.layout.props)?
+      },
+      _ => return None,
+   };
+   let len = usize::from(*item.get(at)?);
+   std::str::from_utf8(item.get(at + 1..at + 1 + len)?).ok()
+}
+
+fn keeps(syms: &MenuSymbols, kept: &KeptRows, item: &[u8]) -> bool {
+   item_id(syms, item).map_or_else(|| kept.only.is_none(), |id| kept.keeps(id))
+}
+
+fn trim_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, kept: &KeptRows) {
+   let (Some(vec_drop), false) = (syms.vec_drop, kept.keeps_all()) else {
+      return;
+   };
+   let size = syms.layout.size;
+   let mut dropped = RawMenuVec {
+      cap: 0,
+      ptr: ptr::without_provenance_mut(align_of::<u64>()),
+      len: 0,
+   };
+   // SAFETY: `vec` is the `Vec<MenuItem>` the builder returned, `len` items
+   // `size` bytes apart. Each item either moves down over a slot already
+   // moved out of, or moves into `dropped` through Discord's push, so each is
+   // owned once, and Discord's own drop frees `dropped`.
+   unsafe {
+      let base = (*vec).ptr.cast::<u8>();
+      let mut len = 0;
+      let mut after_separator = true;
+      for at in 0..(*vec).len {
+         let item = base.add(at * size);
+         let separator = Some(item.cast::<u64>().read_unaligned()) == syms.separator_tag;
+         let keep = if separator {
+            !after_separator
+         } else {
+            keeps(syms, kept, std::slice::from_raw_parts(item, size))
+         };
+         if keep {
+            if at != len {
+               ptr::copy_nonoverlapping(item, base.add(len * size), size);
+            }
+            len += 1;
+            after_separator = separator;
+         } else {
+            (syms.vec_push)(&raw mut dropped, item.cast());
+         }
+      }
+      if after_separator && len > 0 {
+         len -= 1;
+         (syms.vec_push)(&raw mut dropped, base.add(len * size).cast());
+      }
+      (*vec).len = len;
+      vec_drop(&raw mut dropped);
+   }
 }
 
 /// The JSON of the message the last menu opened on, read from Discord's memory
@@ -678,7 +807,9 @@ fn append_plugin_actions(
 
    let visible: Vec<&ActionMeta> = actions
       .iter()
-      .filter(|action| action.parent.is_none())
+      .filter(|action| {
+         action.parent.is_none() && matches!(action.place, ActionPlace::OwnGroup | ActionPlace::End)
+      })
       .filter(|action| {
          if !action.has_visible {
             return true;
@@ -703,17 +834,98 @@ fn append_plugin_actions(
       return;
    }
 
-   // Push a native separator first if the menu already has Discord's own items.
+   let (end, own): (Vec<&ActionMeta>, Vec<&ActionMeta>) = visible
+      .into_iter()
+      .partition(|action| action.place == ActionPlace::End);
+   push_rows(syms, vec, &actions, &end, message_id, channel_id);
    // SAFETY: `vec` is the live `Vec<MenuItem>` just returned by `orig_build`.
    let has_existing = unsafe { (*vec).len > 0 };
-   if has_existing && let Some(tag) = syms.separator_tag {
+   if !own.is_empty()
+      && has_existing
+      && let Some(tag) = syms.separator_tag
+   {
       let mut sep = RawMenuItem::zeroed();
       sep.put(0, tag);
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
+   push_rows(syms, vec, &actions, &own, message_id, channel_id);
+}
 
-   for action in visible {
+pub fn message_menu_found() -> bool {
+   MENU_SYMS.get().is_some()
+}
+
+pub fn has_channel_rows() -> bool {
+   ACTIONS.read().is_ok_and(|actions| {
+      actions
+         .iter()
+         .any(|action| action.place == ActionPlace::Channel)
+   })
+}
+
+pub fn row_index(vec: *const RawMenuVec, id: &str) -> Option<usize> {
+   let syms = MENU_SYMS.get()?;
+   let size = syms.layout.size;
+   // SAFETY: `vec` is a `Vec<MenuItem>` a menu builder just returned, items
+   // `size` bytes apart.
+   let items = unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * size) };
+   items
+      .chunks_exact(size)
+      .position(|item| item_id(syms, item) == Some(id))
+}
+
+pub fn insert_channel_rows(vec: *mut RawMenuVec, at: usize, channel: u64) {
+   // SAFETY: `vec` is the `Vec<MenuItem>` a menu builder just returned.
+   let (Some(syms), false) = (MENU_SYMS.get(), unsafe { (*vec).len } == 0) else {
+      return;
+   };
+   let actions: Vec<ActionMeta> = ACTIONS
+      .read()
+      .map_or_else(|_| Vec::new(), |guard| guard.clone());
+   let rows = actions.iter().filter(|action| {
+      action.place == ActionPlace::Channel
+         && match action.owner {
+            Owner::Wasm { action: id, .. } if action.has_visible => {
+               phoenix_runtime::wasm_channel_visible(id, channel)
+            },
+            _ => true,
+         }
+   });
+   let size = syms.layout.size;
+   for (offset, action) in rows.enumerate() {
+      let Some(mut item) = action_item(syms, action, 0, channel) else {
+         continue;
+      };
+      // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`. The new
+      // last item then moves to `to`, the ones from there one up, all inside
+      // the buffer the push grew, `size` bytes apart.
+      unsafe {
+         (syms.vec_push)(vec, &raw mut item);
+         let last = (*vec).len - 1;
+         let to = (at + offset).min(last);
+         let base = (*vec).ptr.cast::<u8>();
+         let mut moving = RawMenuItem::zeroed();
+         ptr::copy_nonoverlapping(base.add(last * size), moving.as_mut_ptr(), size);
+         ptr::copy(
+            base.add(to * size),
+            base.add((to + 1) * size),
+            (last - to) * size,
+         );
+         ptr::copy_nonoverlapping(moving.as_mut_ptr(), base.add(to * size), size);
+      }
+   }
+}
+
+fn push_rows(
+   syms: &MenuSymbols,
+   vec: *mut RawMenuVec,
+   actions: &[ActionMeta],
+   rows: &[&ActionMeta],
+   message_id: u64,
+   channel_id: u64,
+) {
+   for &action in rows {
       let mut children = actions
          .iter()
          .filter(|child| child.parent == Some(action.id))
@@ -760,11 +972,12 @@ fn finish_item(
       (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
       let mut item = next;
 
-      // Discord's own submenu rows carry no icon, so a child without one gets
-      // none rather than the puzzle piece top-level rows fall back to.
-      let icon = match (&action.icon, action.parent) {
-         (None, Some(_)) => None,
-         (icon, _) => map_icon(icon.as_deref()),
+      // Discord's own submenu and channel menu rows carry no icon, so a row
+      // there without one gets none rather than the puzzle piece message menu
+      // rows fall back to.
+      let icon = match (&action.icon, action.parent, action.place) {
+         (None, Some(_), _) | (None, _, ActionPlace::Channel) => None,
+         (icon, ..) => map_icon(icon.as_deref()),
       };
       if let Some(icon_id) = icon {
          let mut next = RawMenuItem::zeroed();
@@ -1015,6 +1228,7 @@ mod arm64 {
                .and_then(sret_caller)
                .map(|func| std::mem::transmute::<usize, super::WithColorFn>(func)),
             vec_push:          std::mem::transmute::<usize, super::VecPushFn>(menu.vec_push),
+            vec_drop:          None,
             separator_tag:     menu.separator_tag,
             layout:            menu.layout,
             id_offset:         None,

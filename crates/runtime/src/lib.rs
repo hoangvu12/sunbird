@@ -62,6 +62,7 @@ pub mod update;
 pub mod wasm;
 
 pub use platform::{
+   ActionPlace,
    Align,
    BannerPicture,
    ButtonSpec,
@@ -74,6 +75,7 @@ pub use platform::{
    Here,
    Holding,
    IconSpec,
+   KeptRows,
    Look,
    LookError,
    MenuEntry,
@@ -92,6 +94,8 @@ pub use platform::{
    Rendered,
    ShortcutSpec,
    Space,
+   Surface,
+   TabSpec,
    TapModifiers,
    TextStyle,
    ThemeInfo,
@@ -630,6 +634,23 @@ pub fn wasm_button_pressed(id: u64) {
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
 pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
    wasm::actions::press(action, child, message);
+}
+
+/// Which of Discord's rows on `surface` every trimming wasm plugin keeps for
+/// `message`, the message's JSON. Blocks on each plugin in turn.
+#[must_use]
+pub fn wasm_kept_rows(surface: Surface, message: &str) -> KeptRows {
+   wasm::actions::kept_rows(surface, message)
+}
+
+/// Whether channel action `action` shows for `channel`. Blocks on its plugin.
+#[must_use]
+pub fn wasm_channel_visible(action: u64, channel: u64) -> bool {
+   wasm::actions::channel_visible(action, channel)
+}
+
+pub fn wasm_channel_press(action: u64, channel: u64) {
+   wasm::actions::channel_press(action, channel);
 }
 
 /// Redraws the platform's settings pages.

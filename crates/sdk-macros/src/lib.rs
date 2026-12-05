@@ -372,6 +372,55 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "menu-handler",
+         grant:   None,
+         methods: &["message_rows", "channel_action_visible", "channel_action"],
+         items:   quote! {
+            /// Which of Discord's rows `message` keeps on `surface`, for
+            /// `ui::trim_message_rows`.
+            fn message_rows(
+               _tag: Tag,
+               _surface: #imports::ui::MessageSurface,
+               _message: &#imports::entities::Message,
+            ) -> #imports::ui::KeptRows {
+               #imports::ui::KeptRows::All
+            }
+
+            /// Whether a `conditional` channel action shows for `channel`.
+            fn channel_action_visible(_tag: Tag, _channel: u64) -> bool {
+               true
+            }
+
+            async fn channel_action(_tag: Tag, _channel: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::menu_handler::Guest for SunbirdExports {
+               fn message_rows(
+                  tag: u32,
+                  surface: #imports::ui::MessageSurface,
+                  message: &#imports::entities::Message,
+               ) -> #imports::ui::KeptRows {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #imports::ui::KeptRows::All;
+                  };
+                  <#ty as Plugin>::message_rows(tag, surface, message)
+               }
+
+               fn channel_action_visible(tag: u32, channel: u64) -> bool {
+                  Tag::try_from(tag)
+                     .is_ok_and(|tag| <#ty as Plugin>::channel_action_visible(tag, channel))
+               }
+
+               async fn on_channel_action(tag: u32, channel: u64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::channel_action(tag, channel).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

@@ -42,6 +42,7 @@ use wasmtime::component::{
 };
 
 use crate::{
+   ActionPlace,
    ButtonSpec,
    Picker,
    Choice,
@@ -57,6 +58,7 @@ use crate::{
    ProgressSpec,
    Setting,
    ShortcutSpec,
+   TabSpec,
    Tweak,
    UiRefusal,
    discord::{
@@ -1653,6 +1655,7 @@ pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
+   Trim(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -1679,6 +1682,7 @@ impl Drop for Mounted {
             }
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
+         Self::Trim(id) => actions::remove_trim(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2301,7 +2305,63 @@ impl ui::Host for Guest {
       tag: u32,
       action: ui::MessageAction,
    ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
-      self.add_action(tag, action)
+      self.add_action(tag, action, ActionPlace::OwnGroup)
+   }
+
+   fn add_message_action_at(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+      place: ui::ActionPlace,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      let place = match place {
+         ui::ActionPlace::OwnGroup => ActionPlace::OwnGroup,
+         ui::ActionPlace::End => ActionPlace::End,
+      };
+      self.add_action(tag, action, place)
+   }
+
+   fn trim_message_rows(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_trim(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::Trim(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_channel_action(
+      &mut self,
+      tag: u32,
+      action: ui::ChannelAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_channel_action(tag, action)
+   }
+
+   fn open_tabs(
+      &mut self,
+      title: String,
+      tabs: Vec<ui::Tab>,
+      selected: u32,
+   ) -> Result<(), ui::UiError> {
+      let tabs = tabs
+         .into_iter()
+         .map(|tab| {
+            TabSpec {
+               label:       tab.label,
+               content:     tab.content,
+               unavailable: tab.unavailable,
+            }
+         })
+         .collect::<Vec<_>>();
+      let selected = usize::try_from(selected).map_err(|_| ui::UiError::Invalid)?;
+      if selected >= tabs.len() {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_tabs(&title, &tabs, selected)
+         .map_err(refusal)
    }
 
    fn current_place(&mut self) -> Place {

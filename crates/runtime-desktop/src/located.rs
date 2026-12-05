@@ -52,6 +52,10 @@ use phoenix_sigs::{
          self,
          ChannelSidebar,
       },
+      channel_menu::{
+         self,
+         ChannelMenus,
+      },
       chat::{
          self,
          PaneCommands,
@@ -83,6 +87,10 @@ use phoenix_sigs::{
       gpui_layout::{
          self,
          GpuiLayout,
+      },
+      hover_bar::{
+         self,
+         HoverBar,
       },
       mana_theme::{
          self,
@@ -262,6 +270,12 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
 pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
    Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
 pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
+pub static HOVER_BAR: Locator<HoverBar> =
+   Locator::new("hover_bar::hover_bar", |ix| hover_bar::hover_bar(ix));
+pub static CHANNEL_MENUS: Locator<ChannelMenus> =
+   Locator::new("channel_menu::channel_menus", |ix| {
+      channel_menu::channel_menus(ix)
+   });
 pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
@@ -331,6 +345,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(target_os = "linux")]
       &WAYLAND_FRAME,
       &SUBMENU,
+      &HOVER_BAR,
+      &CHANNEL_MENUS,
       &BUILD_EXPIRY,
       &MANA_THEME,
       &COMMANDS,

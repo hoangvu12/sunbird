@@ -48,6 +48,7 @@ use phoenix_runtime::{
    PageEvent,
    PageKind,
    PageNode,
+   TabSpec,
    TextStyle,
    highlight::{
       self,
@@ -226,6 +227,11 @@ pub enum ModalSection {
       checks:      bool,
       toggle:      OnPress,
       options:     Vec<(String, bool, OnPress)>,
+   },
+   Tabs {
+      tabs:     Arc<[TabSpec]>,
+      selected: usize,
+      pick:     Arc<dyn Fn(usize) + Send + Sync>,
    },
 }
 
@@ -1782,6 +1788,35 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
    true
 }
 
+pub fn open_tabs(title: &str, tabs: &[TabSpec], selected: usize) {
+   let page = Arc::new(AtomicU64::new(0));
+   let spec = tabs_page(title, tabs.into(), selected, &page);
+   page.store(open_page(spec), Ordering::Release);
+}
+
+fn tabs_page(
+   title: &str,
+   tabs: Arc<[TabSpec]>,
+   selected: usize,
+   page: &Arc<AtomicU64>,
+) -> PageModalSpec {
+   let pick = {
+      let (title, tabs, page) = (title.to_owned(), Arc::clone(&tabs), Arc::clone(page));
+      Arc::new(move |at| {
+         let id = page.load(Ordering::Acquire);
+         replace_page(id, tabs_page(&title, Arc::clone(&tabs), at, &page));
+      })
+   };
+   PageModalSpec {
+      title:    title.to_owned(),
+      sections: vec![ModalSection::Tabs {
+         tabs,
+         selected,
+         pick,
+      }],
+   }
+}
+
 /// Closes an open page modal if its id still matches `id`.
 pub fn close_page(id: u64) {
    let mut guard = active_modal();
@@ -3198,6 +3233,13 @@ fn build_page_body(
             let block = field_block(window, app, label, description.as_deref(), &field)?;
             body = gpui::push_div(body, block);
          },
+         ModalSection::Tabs {
+            tabs,
+            selected,
+            pick,
+         } => {
+            body = gpui::push_div(body, tabs_block(page, tabs, *selected, pick)?);
+         },
          ModalSection::Tree {
             page,
             root,
@@ -3217,6 +3259,79 @@ fn build_page_body(
       }
    }
    Some(body)
+}
+
+fn tabs_block(
+   page: u64,
+   tabs: &[TabSpec],
+   selected: usize,
+   pick: &Arc<dyn Fn(usize) + Send + Sync>,
+) -> Option<RawDiv> {
+   const UNDERLINE_PX: f32 = 2.0;
+   let pal = crate::mana_theme::sunbird_palette();
+   let mut block = gpui::v_stack(16.0)?;
+   gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
+   let mut bar = gpui::h_row(32.0, false)?;
+   gpui::style_div(&mut bar, |s| {
+      s.length(s.at.border_widths[2], gpui_px(1.0));
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.border, Some(0.48)),
+      );
+   });
+   for (at, tab) in tabs.iter().enumerate() {
+      let picked = at == selected;
+      let color = match (picked, &tab.unavailable) {
+         (true, _) => pal.accent,
+         (false, None) => pal.text_muted,
+         (false, Some(_)) => pal.border,
+      };
+      let mut cell = plain_text_div(
+         &tab.label,
+         Some(crate::mana_theme::color_to_argb(color)),
+         14.0,
+      )?;
+      gpui::style_div(&mut cell, |s| {
+         s.length(s.at.padding[2], gpui_px(12.0));
+         s.length(s.at.border_widths[2], gpui_px(UNDERLINE_PX));
+         let underline = if picked { Some(1.0) } else { Some(0.0) };
+         s.hsla(
+            s.at.border_color,
+            crate::mana_theme::color_to_hsla(pal.accent, underline),
+         );
+      });
+      if let Some(why) = &tab.unavailable {
+         let id = format!("sunbird-tab-{page}-{at}");
+         let mut tipped = crate::composer::buttons::with_tooltip(cell, &id, why)?;
+         gpui::push_any(&mut bar, &mut tipped);
+         continue;
+      }
+      if !picked {
+         let pick = Arc::clone(pick);
+         let action = register_modal_action(ModalAction::PageButton(Arc::new(move || pick(at))));
+         gpui::pointing(&mut cell);
+         listen_mouse_down(&mut cell, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+      }
+      bar = gpui::push_div(bar, cell);
+   }
+   block = gpui::push_div(block, bar);
+   if let Some(content) = tabs
+      .get(selected)
+      .and_then(|tab| message_content(&tab.content))
+   {
+      block = gpui::push_div(block, content);
+   }
+   Some(block)
+}
+
+/// `markdown` drawn as a message's content: plain text, until Discord's message
+/// markdown renderer is wired in here.
+fn message_content(markdown: &str) -> Option<RawDiv> {
+   let mut lines = gpui::v_stack(2.0)?;
+   for line in markdown.lines() {
+      lines = gpui::push_div(lines, plain_text_div(line, None, 16.0)?);
+   }
+   Some(lines)
 }
 
 /// What drawing a wasm page's tree needs at every node.

@@ -148,6 +148,7 @@ impl DesktopAction<'_> {
          has_visible: self.visible.is_some(),
          parent:      self.parent,
          owner:       context_menu::Owner::Js,
+         place:       phoenix_runtime::ActionPlace::OwnGroup,
       }
    }
 }

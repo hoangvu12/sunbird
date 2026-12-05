@@ -10,6 +10,7 @@ mod badges;
 mod cache;
 mod call_buttons;
 mod call_idle;
+mod channel_menu;
 mod channels;
 mod client_commands;
 mod commands;
@@ -36,6 +37,7 @@ mod gpui_theme;
 mod headers;
 mod health;
 mod holds;
+mod hover_bar;
 mod icons;
 mod js;
 mod located;
@@ -88,6 +90,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ActionPlace,
    ButtonSpec,
    ChoiceSpec,
    Decoration,
@@ -107,6 +110,7 @@ use phoenix_runtime::{
    Plugin,
    ShortcutSpec,
    Started,
+   TabSpec,
    ThemeInfo,
    Tweak,
    UiRefusal,
@@ -361,6 +365,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
    feature("context_menu", || context_menu::install(&image, &ix));
+   if X86_CODE {
+      feature("channel_menu", || channel_menu::install(&image, &ix));
+      feature("hover_bar", || hover_bar::install(&image, &ix));
+   }
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
@@ -1357,8 +1365,31 @@ impl Platform for Desktop {
       Ok(u32::try_from(picked).ok())
    }
 
+   fn takes_actions(&self, place: ActionPlace) -> bool {
+      match place {
+         ActionPlace::OwnGroup | ActionPlace::End => true,
+         ActionPlace::Channel => channel_menu::hooked(),
+      }
+   }
+
    fn action_added(&self, action: &WasmAction) {
       context_menu::wasm_added(action);
+   }
+
+   fn trims(&self, on: bool) -> Result<(), UiRefusal> {
+      if !context_menu::can_trim() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      context_menu::set_trimming(on);
+      Ok(())
+   }
+
+   fn open_tabs(&self, title: &str, tabs: &[TabSpec], selected: usize) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      modal::open_tabs(title, tabs, selected);
+      Ok(())
    }
 
    fn action_removed(&self, action: &WasmAction) {
