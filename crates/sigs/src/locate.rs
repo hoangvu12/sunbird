@@ -59,6 +59,8 @@ pub mod reactions;
 #[cfg(desktop_locators)]
 pub mod ready;
 #[cfg(desktop_locators)]
+pub mod relative_time;
+#[cfg(desktop_locators)]
 pub mod rows;
 #[cfg(desktop_locators)]
 pub mod scale_fade;
@@ -74,6 +76,8 @@ pub mod spotify;
 pub mod staff;
 #[cfg(desktop_locators)]
 pub mod sticker;
+#[cfg(desktop_locators)]
+pub mod trust;
 #[cfg(desktop_locators)]
 pub mod svg;
 #[cfg(desktop_locators)]
@@ -493,6 +497,24 @@ pub const LOCATORS: &[Locator] = &[
       name:     "media fetch",
       families: DESKTOP,
       run:      |ix| media_fetch(ix).map(|func| format!("{func:?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "relative time",
+      families: DESKTOP,
+      run:      |ix| relative_time::relative_time(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "trusted domain check",
+      families: DESKTOP,
+      run:      |ix| trust::trusted_domain(ix).and_then(|func| hookable(ix, func)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "suspicious download check",
+      families: DESKTOP,
+      run:      |ix| trust::suspicious_download(ix).and_then(|func| hookable(ix, func)),
    },
    Locator {
       name:     "spotify auto pause",
