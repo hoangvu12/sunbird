@@ -44,6 +44,8 @@ const NEAR: usize = 12;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
+const PROPS_REACH: usize = 48;
+const LOOKUP_REACH: usize = 120;
 /// The callee-saved registers a System V closure keeps its environment in.
 const SAVED: [(Reg, Register); 5] = [
    (3, Register::RBX),
@@ -56,10 +58,13 @@ const SAVED: [(Reg, Register); 5] = [
 /// The member list's row renderer, the function formatting `member-{}-{}`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberRow {
-   pub func: usize,
+   pub func:  usize,
    /// `[env+env]` of the name closure points at the member's user id.
-   pub env:  usize,
-   pub name: MemberName,
+   pub env:   usize,
+   pub name:  MemberName,
+   /// Where the row keeps its guild's `Option<GuildId>`, tag then id, from
+   /// the user id `[env+env]` points at. x86 only.
+   pub guild: Option<isize>,
 }
 
 /// Where the member's name joins its row.
@@ -180,6 +185,10 @@ fn member_row_in(
    }
    found.sort_unstable();
    found.dedup();
+   let guild = match isa {
+      Isa::X86_64 { .. } => member_guild(isa, &code, id),
+      _ => None,
+   };
    let mut rows = found
       .into_iter()
       .filter_map(|(closure, env)| {
@@ -191,6 +200,7 @@ fn member_row_in(
             func: func.start,
             env,
             name,
+            guild,
          })
       })
       .collect::<Vec<_>>();
@@ -198,6 +208,80 @@ fn member_row_in(
       1 => Ok(rows.remove(0)),
       count => Err(format!("member name closure matched {count} times")),
    }
+}
+
+/// The row's `Option<GuildId>` slot, from the user id slot at `id`. The row
+/// copies it from the head of its props into the frame, and when it is set
+/// hands its id with the user id to the guild member lookup: `cmp dword ptr
+/// [guild],1`, `mov reg,[guild+8]`, then `mov arg2,reg` and `mov arg3,[id]`
+/// before a call.
+fn member_guild(isa: Isa, code: &Code, id: isize) -> Option<isize> {
+   let (props, guild_arg, user_arg) = (isa.arg(3)?, isa.arg(2)?, isa.arg(3)?);
+   let steps = &code.steps;
+   let head = steps.len().min(PROPS_REACH);
+   let copied = |field: isize| {
+      let (at, reg) = (0..head).find_map(|at| {
+         match load(&steps[at])? {
+            (reg, base, offset) if base == props && offset == field => Some((at, reg)),
+            _ => None,
+         }
+      })?;
+      if steps[..at].iter().any(|step| step.writes & 1 << props != 0) {
+         return None;
+      }
+      let stored = (at + 1..head)
+         .find(|&at| store(&steps[at]).is_some_and(|(value, ..)| value == reg))?;
+      let (_, base, offset) = store(&steps[stored])?;
+      code.stack(stored, base, offset)
+   };
+   let guild = copied(0)?;
+   if copied(8)? != guild + 8 {
+      return None;
+   }
+   let handed = steps.iter().enumerate().any(|(at, step)| {
+      let Op::CmpMem {
+         base,
+         offset,
+         size: 4,
+         value: 1,
+      } = step.op
+      else {
+         return false;
+      };
+      if code.stack(at, base, offset) != Some(guild) {
+         return false;
+      }
+      let value = (at + 1..steps.len().min(at + 4)).find_map(|next| {
+         match load(&steps[next])? {
+            (reg, base, offset) if code.stack(next, base, offset) == Some(guild + 8) => {
+               Some((next, reg))
+            },
+            _ => None,
+         }
+      });
+      let Some((loaded_at, reg)) = value else {
+         return false;
+      };
+      (loaded_at + 1..steps.len().min(loaded_at + LOOKUP_REACH))
+         .filter(|&call| flow::calls(&steps[call]))
+         .any(|call| {
+            let args = call.saturating_sub(NEAR)..call;
+            let passes_guild = args.clone().any(|arg| {
+               steps[arg].op
+                  == Op::Move {
+                     dst: guild_arg,
+                     src: reg,
+                  }
+            });
+            let passes_user = args.into_iter().any(|arg| {
+               load(&steps[arg]).is_some_and(|(to, base, offset)| {
+                  to == user_arg && code.stack(arg, base, offset) == Some(id)
+               })
+            });
+            passes_guild && passes_user
+         })
+   });
+   handed.then_some(guild - id)
 }
 
 /// The closure's `Div::child` calls adding the element its name row was
